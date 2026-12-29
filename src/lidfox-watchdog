@@ -1,0 +1,163 @@
+#!/bin/bash
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C
+umask 022
+
+label=org.lidfox.watchdog
+daemon_label=org.lidfox.daemon
+base=/Library/PrivilegedHelperTools/$daemon_label
+heartbeat="$base/heartbeat"
+deep_file="$base/deep.original"
+log=/var/log/lidfox-watchdog.log
+watch_interval=15
+log_max_bytes=1048576
+log_keep_files=3
+bad_since=0
+last_interval=5
+last_check_ts=0
+wake_grace_until=0
+
+rotate_log() {
+  local target="$1"
+  [[ -f "$target" ]] || return 0
+  local size
+  size=$(stat -f %z "$target" 2>/dev/null || echo 0)
+  (( size > log_max_bytes )) || return 0
+  local i=$((log_keep_files - 1))
+  while (( i >= 1 )); do
+    if [[ -f "${target}.${i}" ]]; then
+      mv -f "${target}.${i}" "${target}.$((i + 1))"
+    fi
+    i=$((i - 1))
+  done
+  mv -f "$target" "${target}.1"
+}
+
+record() {
+  local level="$1"
+  shift
+  rotate_log "$log"
+  echo "$(date '+%F %T') [$level] $*" >> "$log"
+}
+
+clock() { date +%s; }
+readflag() { pmset -g | awk '$1=="SleepDisabled"{print $2;exit}'; }
+setflag() { pmset -a disablesleep "$1"; }
+is_daemon_alive() {
+  local pid="$1"
+  local launchd_pid
+  launchd_pid=$(launchctl print "system/$daemon_label" 2>/dev/null | awk '$1=="pid"{print $3;exit}')
+  [[ -n "$launchd_pid" && "$launchd_pid" =~ ^[0-9]+$ ]] && return 0
+  [[ -n "$pid" && "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null
+}
+
+battery_profile() {
+  pmset -g custom | awk '/^Battery Power:/{b=1;next} /^[^ ]/{b=0}
+    b && $1=="lowpowermode"{l=$2}
+    b && $1=="powernap"{p=$2}
+    END{if(l~/^[01]$/ && p~/^[01]$/)print l,p; else exit 1}'
+}
+write_profile() { pmset -b lowpowermode "$1" powernap "$2"; }
+
+restore_profile() {
+  [[ -f "$deep_file" ]] || return 0
+  local old
+  old=$(cat "$deep_file" 2>/dev/null || true)
+  if [[ "$old" =~ ^[01]\ [01]$ ]]; then
+    if [[ "$(battery_profile)" != "$old" ]]; then
+      write_profile "${old% *}" "${old#* }" || :
+    fi
+    if [[ "$(battery_profile)" == "$old" ]] && rm -f "$deep_file"; then
+      record WATCHDOG "restored battery profile lowpower/powernap=$old"
+      return 0
+    fi
+  fi
+  record ERROR "failed to restore battery profile from $deep_file"
+  return 1
+}
+
+# 仅在主守护进程失联且心跳明显超时时介入，避免与 launchd 正常重启竞争。
+check_once() {
+  [[ -x "$base/lidfox" ]] || return 0
+  if [[ -f "$base/paused" ]]; then bad_since=0; return 0; fi
+
+  local now ts report pid interval age stale_limit hard_limit reason="" gap
+  now=$(clock)
+  if (( last_check_ts > 0 )); then
+    gap=$((now - last_check_ts))
+    if (( gap > watch_interval * 3 || gap < 0 )); then
+      wake_grace_until=$((now + 30))
+    fi
+  fi
+  last_check_ts=$now
+  local valid=0 parsed_int
+  ts='' report=''
+  if [[ -r "$heartbeat" ]] && read -r ts report < "$heartbeat"; then
+    pid=${report#pid=}; pid=${pid%% *}
+    parsed_int=${report#* interval=}; parsed_int=${parsed_int%% *}
+    if [[ "$ts" =~ ^[1-9][0-9]{0,10}$ && "$report" == "pid="*" interval="* &&
+          "$pid" =~ ^[1-9][0-9]*$ && "$parsed_int" =~ ^[1-9][0-9]?$ ]] &&
+       (( parsed_int <= 60 && ts <= now )); then
+      valid=1 last_interval=$parsed_int
+    fi
+  fi
+  stale_limit=$((30 + 3 * last_interval))
+  hard_limit=$((60 + 3 * last_interval))
+  if ((valid)); then
+    bad_since=0
+    age=$((now-ts))
+    if ((age >= stale_limit)) && ! is_daemon_alive "$pid"; then
+      reason="daemon_dead_and_stale(age=${age}s)"
+    elif ((age >= hard_limit && now >= wake_grace_until)); then
+      reason="heartbeat_hard_timeout(age=${age}s)"
+    fi
+  else
+    # 缺失、损坏、未来时间戳共用同一截止时间，不能靠切换错误类型绕过。
+    if ((bad_since == 0 || now < bad_since)); then bad_since=$now; fi
+    if ! is_daemon_alive ""; then
+      reason="unusable_heartbeat_and_daemon_dead"
+    elif ((now-bad_since >= hard_limit && now >= wake_grace_until)); then
+      reason="unusable_heartbeat_timeout"
+    fi
+  fi
+
+  [[ -n "$reason" ]] || return 0
+
+  local flag
+  flag=$(readflag)
+  if [[ "$flag" == "1" ]] || [[ -f "$deep_file" ]]; then
+    record WATCHDOG "trigger=$reason flag=${flag:-unknown}; recovering sleep state"
+    if [[ "$flag" == "1" ]]; then
+      if setflag 0 && [[ "$(readflag)" == "0" ]]; then
+        record WATCHDOG "restored SleepDisabled=0"
+      else
+        record ERROR "failed to restore SleepDisabled=0"
+      fi
+    fi
+    restore_profile || :
+  fi
+}
+
+# 每次完成巡检后更新独立心跳，供安装器和状态命令核验。
+watch_pulse() {
+  local file="$base/watchdog.heartbeat"
+  printf '%s %s\n' "$(clock)" "$$" > "$file.new" && mv -f "$file.new" "$file"
+}
+
+main() {
+  case "${1:-}" in
+    once)
+      [[ $EUID == 0 ]] || { echo '请使用 sudo' >&2; return 1; }
+      check_once ;;
+    run)
+      [[ $EUID == 0 ]] || { echo '请使用 sudo' >&2; return 1; }
+      record INFO "LidFox Watchdog started"
+      while :; do
+        check_once
+        watch_pulse || record ERROR "watchdog pulse failed"
+        sleep "$watch_interval"
+      done ;;
+    *) return 2 ;;
+  esac
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then main "$@"; fi

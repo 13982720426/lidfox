@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>Label</key><string>org.lidfox.watchdog</string>
+<key>ProgramArguments</key><array><string>/Library/PrivilegedHelperTools/org.lidfox.daemon/lidfox-watchdog</string><string>run</string></array>
+<key>RunAtLoad</key><true/>
+<key>KeepAlive</key><true/>
+<key>ThrottleInterval</key><integer>10</integer>
+</dict></plist>

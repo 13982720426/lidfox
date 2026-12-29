@@ -17,6 +17,7 @@ wake_stamp(){ echo "$wake_id"; }
 readpower(){ echo "$s $p"; }
 readlid(){ echo "$l"; }
 read_thermal(){ echo "$h mock"; }
+stop_display(){ display_pid=""; }
 manage_display(){ display_pid=$want; }
 readflag(){ echo "$flag"; }
 setflag(){ if ((broken)); then return 1; fi; flag=$1; }
@@ -104,8 +105,41 @@ write_profile(){ profile="$1 $2"; }; step 110; check "$profile/$deep" '0 1/off'
 reset; p=95; step 100
 launchctl(){ echo "pid = $$"; }
 pmset(){ echo simulated; }
+if status > "$tmp/out"; then exit 1; fi
+echo "$t $$" > "$base/watchdog.heartbeat"
 status > "$tmp/out"; grep -q Daemon=RUNNING "$tmp/out"
 t=250; if status > "$tmp/out"; then exit 1; fi; grep -q STALE "$tmp/out"
 launchctl(){ :; }
 if status > "$tmp/out"; then exit 1; fi; grep -q STOPPED "$tmp/out"
+
+# Two-threshold mode: deep-save at 75% (stays online), active sleep at 70%
+reset; printf 'DEEP_SAVE_THRESHOLD=75\nLOW_BATTERY_THRESHOLD=70\n' > "$config_file"
+p=80; step 100; check "$flag/$deep/$profile" '1/off/0 1'
+p=74; step 105; check "$flag/$deep/$profile/$pending" '1/active/1 0/0'
+p=70; step 110; check "$flag/$deep/$pending" '0/active/1'
+l=No; p=74; step 115; check "$flag/$deep/$profile" '1/off/0 1'
+
+# Watchdog 恢复了原值并删除快照，进程恢复后应重新接管。
+reset; printf 'DEEP_SAVE_THRESHOLD=75\nLOW_BATTERY_THRESHOLD=70\n' > "$config_file"
+p=74; step 100; profile='0 1'; rm -f "$base/deep.original"
+step 130; check "$deep/$profile" 'active/1 0'
+check "$(cat "$base/deep.original")" '0 1'
+# 外部改写不应覆盖最初的快照。
+profile='1 1'; step 160; check "$profile" '1 0'
+s=AC; step 165; check "$profile" '0 1'
+# 失败后按间隔重试，连续失败四次后暂停，退出节能区间后重置。
+reset; writes=0
+write_profile(){ writes=$((writes+1)); return 1; }
+step 100; step 105; check "$writes" 1
+step 130; step 160; step 190; step 220; check "$writes/$deep" '4/failed'
+l=No; step 225; l=Yes; step 230; check "$writes" 5
+write_profile(){ profile="$1 $2"; }
+step 260; check "$deep/$profile" 'active/1 0'
+reset; printf 'DEEP_SAVE_THRESHOLD=10\nLOW_BATTERY_THRESHOLD=20\n' > "$config_file"
+step 100; check "$deep/$pending" 'active/1'
+grep -q 'deep_threshold=20 ' "$heartbeat"
+reset; p=90; heartbeat="$tmp/missing/heartbeat"
+step 100 2>/dev/null; check "$heartbeat_failed/$flag" '1/0'
+step 105 2>/dev/null; check "$heartbeat_failed/$flag" '1/0'
+heartbeat=$tmp/heartbeat; step 110; check "$heartbeat_failed/$flag" '0/1'
 echo "PASS $count checks + invalid config, segment and rotation tests"

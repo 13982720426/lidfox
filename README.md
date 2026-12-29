@@ -29,6 +29,24 @@ Most clamshell tools are built for temporary, manual sessions. LidFox is designe
 
 Opening the lid or connecting AC restores saved battery settings on the next running check. LidFox leaves network wake and TCP keepalive unchanged. It cannot guarantee Wi-Fi availability or remote display support. Power settings and effects vary by Mac and OS.
 
+## Two battery thresholds
+
+On battery with the lid closed, the effective saving threshold is the larger of `DEEP_SAVE_THRESHOLD` and `LOW_BATTERY_THRESHOLD`. Both default to 20. To save power earlier, edit the existing entries in the installed configuration.
+
+```ini
+DEEP_SAVE_THRESHOLD=40
+LOW_BATTERY_THRESHOLD=20
+```
+
+From 40% down to just above 20%, LidFox keeps sleep prevention on while saving power unless a safety override applies. At 20% or below, it releases prevention and requests sleep after the grace period. A saving threshold of 10 with a sleep threshold of 20 still starts saving at 20. Disabling active sleep does not disable power saving. Disable each feature separately.
+
+## Monitoring and recovery
+
+- `./src/lidfox version` prints the release version. The installed `status` command checks both launchd PIDs and their heartbeats. Look for `Daemon=RUNNING`, `Watchdog=RUNNING`, and `deep_threshold` (effective value). After wake, allow a check cycle for heartbeats to refresh.
+- The watchdog checks every 15 seconds. If a live daemon has no usable heartbeat for 60 seconds plus three daemon intervals (75 seconds by default), it releases sleep prevention and attempts battery restoration. A long sampling gap gives a 30-second wake grace period. See `/var/log/lidfox-watchdog.log`.
+- While saving, LidFox verifies the battery profile every 30 seconds or on the next cycle. After an application failure it retries up to three times, then waits for the saving condition to clear. Restoration failures continue to retry.
+- Installation checks the running version, configuration, stable PIDs and two watchdog pulses. Failed checks trigger rollback. Keep the backup path printed by the installer.
+
 ## Build and test
 
 Use macOS with Xcode Command Line Tools. The original policy was developed on an M4 MacBook Air. The standalone installer still needs on-device validation.
