@@ -1,0 +1,40 @@
+name: Bug Report
+description: Report a bug or unexpected sleep/power behavior in LidFox
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue! Please include your Mac model, macOS version, and `lidfox status` output so we can diagnose power/sleep behavior accurately.
+  - type: input
+    id: mac_model
+    attributes:
+      label: Mac Model & Chip
+      placeholder: e.g. MacBook Air M4 / MacBook Pro M3 Pro
+    validations:
+      required: true
+  - type: input
+    id: macos_version
+    attributes:
+      label: macOS Version
+      placeholder: e.g. macOS 15.3
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the expected behavior vs what actually happened.
+    validations:
+      required: true
+  - type: textarea
+    id: status_output
+    attributes:
+      label: Output of `lidfox status` and `pmset -g`
+      render: shell
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs (`/var/log/lidfox.log`)
+      description: Please redact any personal or sensitive information before posting.
+      render: shell

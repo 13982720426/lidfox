@@ -1,0 +1,427 @@
+#!/bin/bash
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C
+umask 022
+
+label=org.lidfox.daemon
+base=/Library/PrivilegedHelperTools/$label
+plist=/Library/LaunchDaemons/$label.plist
+config_file="$base/config.conf"
+log=/var/log/lidfox.log
+battery_log=/var/log/lidfox-battery.log
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+version=1.2.0
+# 源码目录只允许只读命令，避免误启动第二个守护程序。
+heartbeat="$base/heartbeat"
+config_seen=0
+config_health=defaults
+defaults(){
+  ENABLE_DEEP_SAVE=1 LOW_BATTERY_THRESHOLD=20 ENABLE_ACTIVE_SLEEP=1 SLEEP_GRACE_SECONDS=10
+  WAKE_RECHECK_COOLDOWN=30 CHECK_INTERVAL=5 THERMAL_THRESHOLD=2
+  THERMAL_RESUME_THRESHOLD=1 LOG_MAX_BYTES=1048576 LOG_KEEP_FILES=5
+}
+defaults
+
+# 在独立进程里解析全部配置，任何一项无效都不提交。缺省选项重新取默认值。
+parse_config() (
+  defaults
+  local line key val min max keys=' '
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%%#*}"
+    [[ "$line" =~ ^[[:space:]]*$ ]] && continue
+    [[ "$line" =~ ^[[:space:]]*([A-Z_]+)[[:space:]]*=[[:space:]]*([0-9]{1,10})[[:space:]]*$ ]] || exit 1
+    key=${BASH_REMATCH[1]}
+    val=$((10#${BASH_REMATCH[2]}))
+    [[ "$keys" != *" $key "* ]] || exit 1
+    keys="$keys$key "
+    case "$key" in
+      LOW_BATTERY_THRESHOLD) min=0 max=100 ;;
+      ENABLE_ACTIVE_SLEEP|ENABLE_DEEP_SAVE) min=0 max=1 ;;
+      SLEEP_GRACE_SECONDS) min=0 max=600 ;;
+      WAKE_RECHECK_COOLDOWN) min=5 max=600 ;;
+      CHECK_INTERVAL) min=1 max=60 ;;
+      THERMAL_THRESHOLD|THERMAL_RESUME_THRESHOLD) min=0 max=3 ;;
+      LOG_MAX_BYTES) min=10240 max=2147483647 ;;
+      LOG_KEEP_FILES) min=1 max=20 ;;
+      *) exit 1 ;;
+    esac
+    ((val>=min && val<=max)) || exit 1
+    printf -v "$key" '%d' "$val"
+  done <<< "$1"
+  (( THERMAL_THRESHOLD == 0 || THERMAL_RESUME_THRESHOLD < THERMAL_THRESHOLD )) || exit 1
+  echo "$LOW_BATTERY_THRESHOLD $ENABLE_ACTIVE_SLEEP $SLEEP_GRACE_SECONDS $WAKE_RECHECK_COOLDOWN $CHECK_INTERVAL $THERMAL_THRESHOLD $THERMAL_RESUME_THRESHOLD $LOG_MAX_BYTES $LOG_KEEP_FILES $ENABLE_DEEP_SAVE"
+)
+
+load_config(){
+  local cfg="${1:-$config_file}" content parsed
+  if [[ -r "$cfg" ]] && content=$(<"$cfg"); then
+    if ((config_seen)) && [[ "$config_text" == "$content" ]]; then [[ "$config_health" == ok ]]; return; fi
+    config_seen=1 config_text="$content"
+    if parsed=$(parse_config "$content"); then
+      read -r LOW_BATTERY_THRESHOLD ENABLE_ACTIVE_SLEEP SLEEP_GRACE_SECONDS WAKE_RECHECK_COOLDOWN CHECK_INTERVAL THERMAL_THRESHOLD THERMAL_RESUME_THRESHOLD LOG_MAX_BYTES LOG_KEEP_FILES ENABLE_DEEP_SAVE <<< "$parsed"
+      config_health=ok
+      if [[ "$running" == 1 ]]; then record INFO "config loaded: threshold=$LOW_BATTERY_THRESHOLD interval=$CHECK_INTERVAL thermal=$THERMAL_THRESHOLD/$THERMAL_RESUME_THRESHOLD"; fi
+      return 0
+    fi
+  else
+    config_seen=0
+  fi
+  if [[ "$running" == 1 && "$config_health" != invalid ]]; then record ERROR "invalid or missing config; keeping last valid settings"; fi
+  config_health=invalid
+  return 1
+}
+rotate_log() {
+  local target="$1"
+  [[ -f "$target" ]] || return 0
+  local size
+  size=$(stat -f %z "$target" 2>/dev/null || echo 0)
+  (( size > LOG_MAX_BYTES )) || return 0
+  local i=$((LOG_KEEP_FILES - 1))
+  while (( i >= 1 )); do
+    if [[ -f "${target}.${i}" ]]; then
+      mv -f "${target}.${i}" "${target}.$((i + 1))"
+    fi
+    i=$((i - 1))
+  done
+  mv -f "$target" "${target}.1"
+}
+
+record() {
+  local level="$1"
+  shift
+  rotate_log "$log"
+  echo "$(date '+%F %T') [$level] $*" >> "$log"
+}
+
+record_battery() {
+  rotate_log "$battery_log"
+  echo "$(date '+%F %T') $*" >> "$battery_log"
+}
+
+format_duration() {
+  local sec=$1
+  local h=$((sec / 3600))
+  local m=$(((sec % 3600) / 60))
+  local s=$((sec % 60))
+  if (( h > 0 )); then
+    printf "%dh%02dm%02ds" "$h" "$m" "$s"
+  elif (( m > 0 )); then
+    printf "%dm%02ds" "$m" "$s"
+  else
+    printf "%ds" "$s"
+  fi
+}
+
+parse_power() {
+  local batt_text="$1"
+  local src="Unknown" pct="-1"
+  case "$batt_text" in
+    *"from 'AC Power'"*) src="AC" ;;
+    *"from 'Battery Power'"*) src="Battery" ;;
+  esac
+  if [[ "$batt_text" =~ InternalBattery[^%]*[[:space:]]([0-9]{1,3})% ]]; then
+    pct=$((10#${BASH_REMATCH[1]}))
+  fi
+  echo "$src $pct"
+}
+
+read_thermal(){
+  local out
+  if out=$("$base/thermal-check" 2>/dev/null); then
+    case "$out" in '0 nominal'|'1 fair'|'2 serious'|'3 critical') echo "$out"; return;; esac
+  fi
+  echo "-1 unknown"
+}
+
+# 未知读数只撤销防睡眠，不能授权主动睡眠。低电量与热保护独立。
+evaluate_policy(){
+  local src=$1 pct=$2 therm=$3 paused=$4
+  if ((paused)); then echo '0 paused'
+  elif [[ "$src" == Battery ]] && ((pct < 0 || pct > 100)); then echo '0 unknown_battery'
+  elif [[ "$src" == Battery ]] && ((pct <= LOW_BATTERY_THRESHOLD)); then echo '0 low_battery'
+  elif ((therm)); then echo '0 thermal_protection'
+  elif [[ "$src" == AC ]]; then echo '1 ac_power'
+  elif [[ "$src" == Battery ]]; then echo '1 battery_ok'
+  else echo '0 unknown_power'; fi
+}
+
+update_thermal(){
+  local old=$thermal_throttled
+  if (( THERMAL_THRESHOLD == 0 )); then
+    thermal_throttled=0 failures=0
+  elif ((therm_lvl < 0)); then
+    failures=$((failures+1))
+    if ((failures == 1)); then record ERROR 'thermal sensor unavailable'; fi
+    if ((failures >= 3 || !thermal_valid)); then thermal_throttled=1; fi
+  else
+    if ((failures)); then record INFO 'thermal sensor recovered'; fi
+    failures=0 thermal_valid=1
+    if ((therm_lvl >= THERMAL_THRESHOLD)); then thermal_throttled=1
+    elif ((therm_lvl <= THERMAL_RESUME_THRESHOLD)); then thermal_throttled=0; fi
+  fi
+  if ((old != thermal_throttled)); then record PROTECT "thermal protection=$thermal_throttled state=$therm_name"; fi
+}
+readflag() { pmset -g | awk '$1=="SleepDisabled"{print $2;exit}'; }
+readlid() { ioreg -r -n IOPMrootDomain -d 1 | awk '/"AppleClamshellState" =/{print $NF;exit}'; }
+display_pid=''
+stop_display() {
+  if [[ -n "$display_pid" ]]; then
+    kill "$display_pid" 2>/dev/null
+    wait "$display_pid" 2>/dev/null
+    display_pid=''
+    record "INFO" "display request released"
+  fi
+}
+clock(){ date +%s; }
+wake_stamp(){ sysctl -n kern.waketime 2>/dev/null; }
+readpower(){ parse_power "$(pmset -g batt)"; }
+is_paused(){ [[ -f "$base/paused" ]]; }
+request_sleep(){ pmset sleepnow; }
+setflag(){ pmset -a disablesleep "$1"; }
+manage_display(){
+  if ((want)); then
+    if [[ -z "$display_pid" ]] || ! kill -0 "$display_pid" 2>/dev/null; then
+      /usr/bin/caffeinate -d -w "$$" &
+      display_pid=$!
+      record INFO "display request started pid=$display_pid"
+    fi
+  else stop_display; fi
+}
+# 只操作电池配置。先持久化原值，异常退出后下次启动可恢复。
+battery_profile(){
+  pmset -g custom | awk '/^Battery Power:/{b=1;next} /^[^ ]/{b=0}
+    b && $1=="lowpowermode"{l=$2}
+    b && $1=="powernap"{p=$2}
+    END{if(l~/^[01]$/ && p~/^[01]$/)print l,p; else exit 1}'
+}
+write_profile(){ pmset -b lowpowermode "$1" powernap "$2"; }
+restore_profile(){
+  local file="$base/deep.original" old
+  [[ -f "$file" ]] || return 0
+  old=$(cat "$file")
+  if [[ "$old" =~ ^[01]\ [01]$ ]]; then
+    if [[ "$(battery_profile)" != "$old" ]]; then
+      write_profile "${old% *}" "${old#* }" || :
+    fi
+    if [[ "$(battery_profile)" == "$old" ]] && rm -f "$file"; then
+      record POWER "deep restored lowpower/powernap=$old"
+      return 0
+    fi
+  fi
+  record ERROR 'deep restore failed; retaining snapshot for retry'
+  return 1
+}
+sync_deep(){
+  local file="$base/deep.original" old
+  if ((paused || !ENABLE_DEEP_SAVE)) || [[ "$config_health" != ok ]] || ! eligible "$src" "$pct" "$lid"; then
+    deep=off
+    restore_profile || deep=restore_pending
+    return 0
+  fi
+  [[ "$deep" == active || "$deep" == failed ]] && return 0
+  if [[ -f "$file" ]]; then
+    restore_profile || { deep=restore_pending; return 0; }
+  fi
+  deep=failed
+  if ! old=$(battery_profile) || [[ ! "$old" =~ ^[01]\ [01]$ ]]; then
+    record ERROR 'deep unavailable: battery settings unknown'; return 0
+  fi
+  if [[ "$old" != '1 0' ]]; then
+    if ! (umask 077; printf '%s\n' "$old" > "$file.new" && mv -f "$file.new" "$file"); then
+      record ERROR 'deep snapshot failed'; return 0
+    fi
+    if ! write_profile 1 0 || [[ "$(battery_profile)" != '1 0' ]]; then
+      record ERROR 'deep apply failed; reverting'
+      restore_profile || deep=restore_pending
+      return 0
+    fi
+  fi
+  deep=active
+  record POWER "deep active original=$old lowpower=1 powernap=0"
+}
+
+init_state(){
+  deep=off
+  last_state='' thermal_throttled=0 thermal_valid=0 failures=0
+  last_wake='' last_loop=0 pending=0 attempts=0 due=0
+  prev_lid='' segment='' last_pct=-1 last_heartbeat=0
+  display_pid='' last_report=''
+}
+
+# 每次电源切换、睡眠或时间缺口都拆分统计，不把充电或睡眠计入放电速率。
+finish_segment(){
+  [[ -n "$segment" ]] || return 0
+  local dur=$(( $2 - started )) end=$3 delta=NA rate=NA
+  ((dur>=0)) || dur=0
+  if ((start_pct>=0 && start_pct<=100 && end>=0 && end<=100)); then
+    delta=$((end-start_pct))
+    if [[ "$segment" == Battery ]] && ((dur>=60 && delta<=0)); then
+      rate=$(awk -v d="$delta" -v s="$dur" 'BEGIN{printf "%.1f%%/h",-d*3600/s}')
+    fi
+  fi
+  record_battery "reason=$1 source=$segment duration=$(format_duration "$dur") start=$start_pct% end=$end% delta=$delta discharge=$rate"
+  segment=''
+}
+track_segment(){
+  if ((woke)); then finish_segment wake_gap "$last_loop" "$last_pct"; fi
+  if [[ "$lid" != Yes ]]; then finish_segment lid_open_or_unknown "$now" "$pct"
+  else
+    if [[ "$segment" != "$src" ]]; then
+      finish_segment source_change "$now" "$pct"
+      segment=$src started=$now start_pct=$pct
+    fi
+  fi
+  if [[ "$lid" != "$prev_lid" ]]; then
+    record POWER "lidClosed=$lid src=$src pct=$pct% displayRequestPid=${display_pid:-off}"
+    prev_lid=$lid
+  fi
+  last_loop=$now last_pct=$pct
+}
+
+sync_flag(){
+  local before
+  actual=$(readflag)
+  before=$actual
+  if [[ "$actual" != "$want" ]]; then
+    if ((want)) && is_paused; then return; fi
+    if ! setflag "$want"; then record ERROR "pmset failed target=$want"; fi
+    actual=$(readflag)
+    if [[ "$actual" != "$want" ]]; then record ERROR "verification failed target=$want actual=$actual"
+    else record CORRECTION "$src($reason) change $before -> $want verified=$actual"; fi
+  elif [[ "$src/$reason/$want" != "$last_state" ]]; then
+    record INFO "$src($reason) SleepDisabled=$actual pct=$pct% thermal=$therm_name"
+  fi
+  last_state="$src/$reason/$want"
+}
+reset_pending(){ pending=0 attempts=0 due=0; }
+eligible(){
+  [[ "$1" == Battery && "$3" == Yes ]] &&
+    ((ENABLE_ACTIVE_SLEEP && $2 >= 0 && $2 <= LOW_BATTERY_THRESHOLD))
+}
+active_sleep(){
+  local check_src check_pct check_lid delay result
+  if ((paused)) || ! eligible "$src" "$pct" "$lid"; then reset_pending; return; fi
+  if ((!pending)); then
+    pending=1 due=$((now+SLEEP_GRACE_SECONDS))
+    record PROTECT "low battery $pct% grace=${SLEEP_GRACE_SECONDS}s"
+  fi
+  if ((woke)); then
+    due=$((now+WAKE_RECHECK_COOLDOWN))
+    record PROTECT "wake recheck in ${WAKE_RECHECK_COOLDOWN}s"
+  fi
+  ((now>=due)) || return 0
+  # 临近执行时重新采样。绝不依赖上一轮电量、合盖或暂停状态。
+  load_config || :
+  read -r check_src check_pct <<< "$(readpower)"
+  check_lid=$(readlid)
+  if ! eligible "$check_src" "$check_pct" "$check_lid" || is_paused; then
+    restore_profile && deep=off || deep=restore_pending
+    record INFO 'sleep cancelled during final check'
+    reset_pending; return
+  fi
+  if [[ "$(readflag)" != 0 ]]; then
+    record ERROR 'sleep deferred: SleepDisabled not confirmed off'
+    due=$((now+WAKE_RECHECK_COOLDOWN)); return
+  fi
+  # 请求返回 0 也不等同于已睡眠。持续清醒时按 1/2/4/8 倍间隔退避。
+  delay=$((WAKE_RECHECK_COOLDOWN << (attempts<3 ? attempts : 3)))
+  ((delay>600)) && delay=600
+  attempts=$((attempts+1))
+  due=$((now+delay))
+  record PROTECT "sleep request $attempts pct=$check_pct% retry=${delay}s if still awake"
+  if result=$(request_sleep 2>&1); then
+    record PROTECT 'sleep request accepted; awaiting wake evidence'
+  else
+    record ERROR "sleep request failed: ${result:0:160}"
+  fi
+}
+
+heartbeat_write(){
+  local report="pid=$$ version=$version policy=$reason thermal=$therm_name config=$config_health interval=$CHECK_INTERVAL threshold=$LOW_BATTERY_THRESHOLD flag=$actual display=${display_pid:-off} attempts=$attempts deep_enabled=$ENABLE_DEEP_SAVE deep=$deep"
+  if [[ "$report" != "$last_report" ]] || ((now-last_heartbeat>=15 || now<last_heartbeat)); then
+    printf '%s %s\n' "$now" "$report" > "$heartbeat.new" && mv -f "$heartbeat.new" "$heartbeat"
+    last_report=$report last_heartbeat=$now
+  fi
+}
+tick(){
+  load_config || :
+  now=$(clock)
+  local stamp gap
+  stamp=$(wake_stamp)
+  gap=$((now-last_loop))
+  woke=0
+  if ((last_loop>0)); then
+    if [[ -n "$stamp" && -n "$last_wake" && "$stamp" != "$last_wake" ]] || ((gap>CHECK_INTERVAL*3 || gap<0)); then
+      woke=1
+      record POWER "wake or sampling gap: ${gap}s"
+    fi
+  fi
+  [[ -n "$stamp" ]] && last_wake=$stamp
+  read -r src pct <<< "$(readpower)"
+  lid=$(readlid)
+  read -r therm_lvl therm_name <<< "$(read_thermal)"
+  paused=0
+  if is_paused; then paused=1; fi
+  update_thermal
+  read -r want reason <<< "$(evaluate_policy "$src" "$pct" "$thermal_throttled" "$paused")"
+  sync_deep
+  manage_display
+  track_segment
+  sync_flag
+  heartbeat_write
+  active_sleep
+}
+
+status(){
+  local pid ts report age interval health=STOPPED
+  pid=$(launchctl print "system/$label" 2>/dev/null | awk '$1=="pid"{print $3;exit}')
+  if [[ -n "$pid" ]]; then health=STARTING_OR_STALE; fi
+  if [[ -r "$heartbeat" ]]; then
+    read -r ts report < "$heartbeat"
+    age=$(($(clock)-ts))
+    interval=${report#*interval=}; interval=${interval%% *}
+    if [[ -n "$pid" && "$report" == "pid=$pid "* && "$interval" =~ ^[0-9]+$ ]] && ((age>=0 && age<30+3*interval)); then health=RUNNING; fi
+  fi
+  echo "LidFox v$version Daemon=$health HeartbeatAge=${age:-unknown}s"
+  echo "LastReport: ${report:-none}"
+  pmset -g batt
+  echo "SleepDisabled=$(readflag) LidClosed=$(readlid) ThermalState=$(read_thermal)"
+  if is_paused; then echo "Pause requested"; fi
+  if [[ -f "$battery_log" ]]; then tail -5 "$battery_log"; fi
+  tail -8 "$log"
+  [[ "$health" == RUNNING ]]
+}
+
+main(){
+ case "${1:-}" in
+   test)
+     load_config "${LIDFOX_TEST_CONFIG:-$script_dir/../config/config.conf}" || return 1
+     read -r src pct <<< "$(parse_power "$(cat)")"
+     evaluate_policy "$src" "$pct" "${LIDFOX_TEST_THERMAL:-0}" "${LIDFOX_TEST_PAUSED:-0}"
+     return ;;
+   validate) load_config "${2:-$config_file}" || { echo '配置文件缺失或无效' >&2; return 1; }; return 0 ;;
+   status) status; return ;;
+ esac
+ [[ "$script_dir" == "$base" ]] || { echo "Use the installed daemon for this command" >&2; return 1; }
+ [[ $EUID == 0 ]] || { echo '请使用 sudo'; return 1; }
+ case "$1" in
+   pause) touch "$base/paused" && setflag 0 && record INFO 'pause requested' ;;
+   resume) rm -f "$base/paused" && record INFO 'resume requested' ;;
+   uninstall)
+     if launchctl print system/$label >/dev/null 2>&1; then launchctl bootout system/$label || return 1; fi
+     restore_profile || return 1
+     original=$(cat "$base/original") || return 1
+     [[ "$original" == 0 || "$original" == 1 ]] && setflag "$original" || return 1
+     rm -f "$base/original" "$base/deep.original.new" "$plist" "$base/paused" "$base/config.conf" "$base/thermal-check" "$heartbeat" "$heartbeat.new" "$base/lidfox" || return 1
+     rmdir "$base" ;;
+   run)
+     running=1
+     init_state
+     trap 'exit 0' TERM INT
+     trap 'stop_display; restore_profile' EXIT
+     record INFO "LidFox v$version started"
+     while :; do tick; sleep "$CHECK_INTERVAL"; done ;;
+   *) return 2 ;;
+ esac
+}
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then main "$@"; fi
