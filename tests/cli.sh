@@ -1,0 +1,152 @@
+#!/bin/bash
+set -eu
+cd "$(dirname "$0")/.."
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+# shellcheck source=src/lidfox
+source src/lidfox
+
+base="$tmp/base"
+mkdir -p "$base"
+heartbeat="$base/heartbeat"
+config_file="$tmp/config.conf"
+log="$tmp/lidfox.log"
+battery_log="$tmp/lidfox-battery.log"
+
+cat > "$config_file" <<'CFG'
+LOW_BATTERY_THRESHOLD=20
+DEEP_SAVE_THRESHOLD=40
+DISPLAY_MODE=system
+CFG
+
+clock(){ echo 1000; }
+readflag(){ echo 1; }
+readlid(){ echo Yes; }
+read_thermal(){ echo "0 nominal"; }
+readpower(){ echo "Battery 35"; }
+launchctl(){
+  if [[ "$*" == *"org.lidfox.daemon"* ]]; then echo "pid = 111"; fi
+  if [[ "$*" == *"org.lidfox.watchdog"* ]]; then echo "pid = 222"; fi
+}
+printf '%s pid=111 version=%s policy=battery_ok thermal=nominal config=ok interval=5 threshold=20 flag=1 display=off display_mode=system attempts=0 deep_enabled=1 deep_threshold=40 deep=active\n' 995 "$version" > "$heartbeat"
+printf '%s 222\n' 996 > "$base/watchdog.heartbeat"
+
+# 1. status --json
+out_status=$(status --json)
+plutil -convert xml1 -o /dev/null - <<< "$out_status"
+[[ "$out_status" == *'"status":"RUNNING"'* ]]
+[[ "$out_status" == *'"displayMode":"system"'* ]]
+[[ "$out_status" == *'"deepSaveThreshold":40'* ]]
+
+# 2. explain (text & json)
+out_explain=$(LIDFOX_TEST_CONFIG="$config_file" LIDFOX_TEST_LID="Yes" LIDFOX_TEST_POWER=$'Now drawing from '\''Battery Power'\''\n -InternalBattery-0 35%;' LIDFOX_TEST_THERMAL=0 LIDFOX_TEST_PAUSED=0 explain_cmd)
+[[ "$out_explain" == *"Current decision: KEEP_AWAKE"* ]]
+[[ "$out_explain" == *"Deep Save: active (threshold=40%)"* ]]
+
+out_explain_json=$(LIDFOX_TEST_CONFIG="$config_file" LIDFOX_TEST_LID="Yes" LIDFOX_TEST_POWER=$'Now drawing from '\''Battery Power'\''\n -InternalBattery-0 35%;' LIDFOX_TEST_THERMAL=0 LIDFOX_TEST_PAUSED=0 explain_cmd --json)
+plutil -convert xml1 -o /dev/null - <<< "$out_explain_json"
+[[ "$out_explain_json" == *'"decision":"KEEP_AWAKE"'* ]]
+[[ "$out_explain_json" == *'"deepSaveActive":true'* ]]
+[[ "$out_explain_json" == *'"displayKeepAwake":false'* ]]
+
+# 3. explain low battery, paused, thermal
+out_low=$(LIDFOX_TEST_CONFIG="$config_file" LIDFOX_TEST_LID="Yes" LIDFOX_TEST_POWER=$'Now drawing from '\''Battery Power'\''\n -InternalBattery-0 15%;' LIDFOX_TEST_THERMAL=0 LIDFOX_TEST_PAUSED=0 explain_cmd --json)
+[[ "$out_low" == *'"decision":"LOW_BATTERY_SLEEP"'* ]]
+
+out_paused=$(LIDFOX_TEST_CONFIG="$config_file" LIDFOX_TEST_LID="Yes" LIDFOX_TEST_POWER=$'Now drawing from '\''Battery Power'\''\n -InternalBattery-0 90%;' LIDFOX_TEST_THERMAL=0 LIDFOX_TEST_PAUSED=1 explain_cmd --json)
+[[ "$out_paused" == *'"decision":"PAUSED"'* ]]
+
+out_therm=$(LIDFOX_TEST_CONFIG="$config_file" LIDFOX_TEST_LID="Yes" LIDFOX_TEST_POWER=$'Now drawing from '\''AC Power'\''\n -InternalBattery-0 90%;' LIDFOX_TEST_THERMAL=2 LIDFOX_TEST_PAUSED=0 explain_cmd --json)
+[[ "$out_therm" == *'"decision":"THERMAL_THROTTLE"'* ]]
+
+# 4. explain with ENABLE_ACTIVE_SLEEP=0 or lid=No -> ALLOW_SLEEP, not LOW_BATTERY_SLEEP
+cat > "$config_file" <<'CFG2'
+LOW_BATTERY_THRESHOLD=20
+DEEP_SAVE_THRESHOLD=20
+ENABLE_ACTIVE_SLEEP=0
+DISPLAY_MODE=system
+CFG2
+out_nosleep=$(LIDFOX_TEST_CONFIG="$config_file" LIDFOX_TEST_LID="No" LIDFOX_TEST_POWER=$'Now drawing from '\''Battery Power'\''\n -InternalBattery-0 15%;' LIDFOX_TEST_THERMAL=0 LIDFOX_TEST_PAUSED=0 explain_cmd --json)
+[[ "$out_nosleep" == *'"decision":"ALLOW_SLEEP"'* ]]
+[[ "$out_nosleep" == *'"activeSleepEnabled":false'* ]]
+
+cat > "$config_file" <<'CFG3'
+LOW_BATTERY_THRESHOLD=20
+DEEP_SAVE_THRESHOLD=40
+ENABLE_DEEP_SAVE=0
+ENABLE_ACTIVE_SLEEP=1
+CFG3
+out_lidopen=$(LIDFOX_TEST_CONFIG="$config_file" LIDFOX_TEST_LID="No" LIDFOX_TEST_POWER=$'Now drawing from '\''Battery Power'\''\n -InternalBattery-0 15%;' LIDFOX_TEST_THERMAL=0 LIDFOX_TEST_PAUSED=0 explain_cmd --json)
+[[ "$out_lidopen" == *'"decision":"ALLOW_SLEEP"'* ]]
+out_nodeep=$(LIDFOX_TEST_CONFIG="$config_file" LIDFOX_TEST_LID="Yes" LIDFOX_TEST_POWER=$'Now drawing from '\''Battery Power'\''\n -InternalBattery-0 70%;' LIDFOX_TEST_THERMAL=0 LIDFOX_TEST_PAUSED=0 explain_cmd --json)
+[[ "$out_nodeep" != *'Deep Save'* ]]
+[[ "$out_nodeep" == *'"deepSaveEnabled":false'* ]]
+[[ "$out_explain_json" == *'"deepSaveActual":true'* ]]
+
+# Fixed-input matrix for deepSaveActual (35% Battery, Lid=Yes, ENABLE_DEEP_SAVE=1)
+cat > "$config_file" <<'CFG_MATRIX'
+LOW_BATTERY_THRESHOLD=20
+DEEP_SAVE_THRESHOLD=40
+DISPLAY_MODE=system
+ENABLE_DEEP_SAVE=1
+THERMAL_THRESHOLD=3
+THERMAL_RESUME_THRESHOLD=1
+CFG_MATRIX
+p35=$'Now drawing from '\''Battery Power'\''\n -InternalBattery-0 35%;'
+
+# Stale heartbeat -> deepSaveActual: false
+printf '%s pid=111 version=%s policy=battery_ok thermal=nominal config=ok interval=5 threshold=20 flag=1 display=off display_mode=system attempts=0 deep_enabled=1 deep_threshold=40 deep=active\n' 100 "$version" > "$heartbeat"
+out_stale=$(LIDFOX_TEST_CONFIG="$config_file" LIDFOX_TEST_LID="Yes" LIDFOX_TEST_POWER="$p35" LIDFOX_TEST_THERMAL=0 LIDFOX_TEST_PAUSED=0 explain_cmd --json)
+[[ "$out_stale" == *'"deepSaveActual":false'* ]]
+
+# PID mismatch -> deepSaveActual: false
+printf '%s pid=999 version=%s policy=battery_ok thermal=nominal config=ok interval=5 threshold=20 flag=1 display=off display_mode=system attempts=0 deep_enabled=1 deep_threshold=40 deep=active\n' 995 "$version" > "$heartbeat"
+out_pid_mismatch=$(LIDFOX_TEST_CONFIG="$config_file" LIDFOX_TEST_LID="Yes" LIDFOX_TEST_POWER="$p35" LIDFOX_TEST_THERMAL=0 LIDFOX_TEST_PAUSED=0 explain_cmd --json)
+[[ "$out_pid_mismatch" == *'"deepSaveActual":false'* ]]
+
+# Valid heartbeat with deep=restore_pending or deep=failed -> deepSaveActual: false
+printf '%s pid=111 version=%s policy=battery_ok thermal=nominal config=ok interval=5 threshold=20 flag=1 display=off display_mode=system attempts=0 deep_enabled=1 deep_threshold=40 deep=restore_pending\n' 995 "$version" > "$heartbeat"
+out_pending=$(LIDFOX_TEST_CONFIG="$config_file" LIDFOX_TEST_LID="Yes" LIDFOX_TEST_POWER="$p35" LIDFOX_TEST_THERMAL=0 LIDFOX_TEST_PAUSED=0 explain_cmd --json)
+[[ "$out_pending" == *'"deepSaveActual":false'* ]]
+
+printf '%s pid=111 version=%s policy=battery_ok thermal=nominal config=ok interval=5 threshold=20 flag=1 display=off display_mode=system attempts=0 deep_enabled=1 deep_threshold=40 deep=failed\n' 995 "$version" > "$heartbeat"
+out_failed=$(LIDFOX_TEST_CONFIG="$config_file" LIDFOX_TEST_LID="Yes" LIDFOX_TEST_POWER="$p35" LIDFOX_TEST_THERMAL=0 LIDFOX_TEST_PAUSED=0 explain_cmd --json)
+[[ "$out_failed" == *'"deepSaveActual":false'* ]]
+
+# Thermal hysteresis: running daemon in thermal_protection at level 2 (between 3 and 1) -> explain keeps THERMAL_THROTTLE
+printf '%s pid=111 version=%s policy=thermal_protection thermal=serious config=ok interval=5 threshold=20 flag=0 display=off display_mode=system attempts=0 deep_enabled=1 deep_threshold=40 deep=off\n' 995 "$version" > "$heartbeat"
+out_therm_hyst=$(LIDFOX_TEST_CONFIG="$config_file" LIDFOX_TEST_LID="Yes" LIDFOX_TEST_POWER="$p35" LIDFOX_TEST_THERMAL=2 LIDFOX_TEST_PAUSED=0 explain_cmd --json)
+[[ "$out_therm_hyst" == *'"decision":"THERMAL_THROTTLE"'* ]]
+
+# 5. doctor --json: healthy when both running; unhealthy when daemon/watchdog stopped; status --json preserves configured values when stopped
+cat > "$config_file" <<'CFG_STOP'
+LOW_BATTERY_THRESHOLD=25
+DEEP_SAVE_THRESHOLD=40
+DISPLAY_MODE=system
+CFG_STOP
+external_assertions(){ echo ""; }
+printf '%s pid=111 version=%s policy=battery_ok thermal=nominal config=ok interval=5 threshold=25 flag=1 display=off display_mode=system attempts=0 deep_enabled=1 deep_threshold=40 deep=active\n' 995 "$version" > "$heartbeat"
+out_doc=$(LIDFOX_TEST_CONFIG="$config_file" doctor_cmd --json)
+plutil -convert xml1 -o /dev/null - <<< "$out_doc"
+[[ "$out_doc" == *'"healthy":true'* && "$out_doc" == *'"status":"healthy"'* ]]
+[[ "$out_doc" == *'"daemon":"ok"'* ]]
+[[ "$out_doc" == *'"watchdog":"ok"'* ]]
+
+launchctl(){ :; }
+set +e
+out_doc_fail=$(LIDFOX_TEST_CONFIG="$config_file" doctor_cmd --json)
+doc_rc=$?
+out_status_stopped=$(LIDFOX_TEST_CONFIG="$config_file" status --json)
+st_rc=$?
+set -e
+[[ $doc_rc -eq 1 && $st_rc -eq 1 ]]
+[[ "$out_doc_fail" == *'"healthy":false'* && "$out_doc_fail" == *'"status":"unhealthy"'* ]]
+[[ "$out_status_stopped" == *'"policy":"unknown"'* && "$out_status_stopped" == *'"deepSave":"unknown"'* ]]
+[[ "$out_status_stopped" == *'"displayMode":"system"'* && "$out_status_stopped" == *'"lowBatteryThreshold":25'* && "$out_status_stopped" == *'"deepSaveThreshold":40'* ]]
+[[ "$out_status_stopped" == *'"policy":"battery_ok"'* && "$out_status_stopped" == *'"deepSave":"active"'* && "$out_status_stopped" == *'"heartbeatAge":5'* ]]
+out_stopped=$(LIDFOX_TEST_CONFIG="$config_file" LIDFOX_TEST_LID="Yes" LIDFOX_TEST_POWER="$p35" LIDFOX_TEST_THERMAL=0 LIDFOX_TEST_PAUSED=0 explain_cmd --json)
+[[ "$out_stopped" == *'"deepSaveActual":false'* ]]
+
+echo "PASS cli status/explain/doctor tests"

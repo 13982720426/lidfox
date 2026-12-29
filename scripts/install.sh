@@ -16,24 +16,35 @@ expected=$(./src/lidfox version)
 for candidate in /Library/LaunchDaemons/*[Ll]id[Gg]uard*.plist; do
   [[ ! -e "$candidate" ]] || { echo "Conflicting daemon: $candidate" >&2; exit 1; }
 done
-[[ -x build/thermal-check ]] || { echo 'Run make test first' >&2; exit 1; }
+swift_bins=(thermal-check lidfox-core lidfox-ctl lidfox-sched lidfox-power lidfox-mcp)
+for b in "${swift_bins[@]}"; do
+  [[ -x "build/$b" ]] || { echo "Run make test first (missing build/$b)" >&2; exit 1; }
+done
+[[ -x "build/LidFox.app/Contents/MacOS/LidFox" ]] || { echo "Run make test first (missing build/LidFox.app)" >&2; exit 1; }
 ./src/lidfox validate config/config.conf
 plutil -lint "config/$label.plist"
 plutil -lint "config/$watchdog_label.plist"
 [[ ! -L "$base" && ! -L "$plist" && ! -L "$watchdog_plist" ]] || exit 1
 if [[ -d "$base" && ! -f "$base/original" ]]; then echo "Incomplete previous installation"; exit 1; fi
+current_sleep_flag=$(pmset -g | awk '$1=="SleepDisabled"{print $2}')
+grep -Eq '^[01]$' <<< "$current_sleep_flag" || { echo "Unable to read SleepDisabled" >&2; exit 1; }
 umask 077
 backup=$(mktemp -d /private/var/tmp/lidfox-backup.XXXXXXXX)
+printf '%s\n' "$current_sleep_flag" > "$backup/current"
 umask 022
 mkdir -p "$base"
 [[ ! -L "$base" && $(stat -f %u "$base") == 0 ]] || exit 1
 chmod 755 "$base"
 old=0
 if launchctl print system/$label >/dev/null 2>&1; then old=1; fi
-for file in "$base/original" "$base/lidfox" "$base/lidfox-watchdog" "$base/thermal-check" "$base/config.conf" "$plist" "$watchdog_plist"; do
+managed_files=("$base/original" "$base/lidfox" "$base/lidfox-watchdog" "$base/config.conf" "$plist" "$watchdog_plist")
+for b in "${swift_bins[@]}"; do
+  managed_files+=("$base/$b")
+done
+for file in "${managed_files[@]}"; do
   if [[ -f "$file" ]]; then cp -p "$file" "$backup/"; fi
 done
-pmset -g | awk '$1=="SleepDisabled"{print $2}' > "$backup/current"
+if [[ -d "$base/LidFox.app" ]]; then cp -Rp "$base/LidFox.app" "$backup/LidFox.app"; fi
 # bootout 异步退出。等待旧实例完全移除，再有限次重试注册。
 stop_one(){
   local svc=$1
@@ -67,10 +78,12 @@ rollback(){
   trap - EXIT
   set +e
   stop_service
-  for file in "$base/original" "$base/lidfox" "$base/lidfox-watchdog" "$base/thermal-check" "$base/config.conf" "$plist" "$watchdog_plist"; do
+  for file in "${managed_files[@]}"; do
     if [[ -f "$backup/${file##*/}" ]]; then cp -p "$backup/${file##*/}" "$file"
     else [[ ! -f "$file" ]] || unlink "$file"; fi
   done
+  rm -rf "$base/LidFox.app"
+  if [[ -d "$backup/LidFox.app" ]]; then cp -Rp "$backup/LidFox.app" "$base/LidFox.app"; fi
   rm -f "$base/watchdog.heartbeat" "$base/watchdog.heartbeat.new"
   if ((old)) || [[ -x "$base/lidfox" && -f "$plist" ]]; then
     start_one "$label" "$plist"
@@ -87,7 +100,10 @@ grep -Eq '^[01]$' "$backup/current" || exit 1
 trap rollback EXIT
 stop_service
 if [[ ! -f "$base/original" ]]; then install -m 600 "$backup/current" "$base/original"; fi
-install -o root -g wheel -m 755 src/lidfox src/lidfox-watchdog build/thermal-check "$base/"
+install -o root -g wheel -m 755 src/lidfox src/lidfox-watchdog build/thermal-check build/lidfox-core build/lidfox-ctl build/lidfox-sched build/lidfox-power build/lidfox-mcp "$base/"
+rm -rf "$base/LidFox.app"
+cp -R build/LidFox.app "$base/LidFox.app"
+chown -R root:wheel "$base/LidFox.app"
 if [[ ! -f "$base/config.conf" ]]; then install -o root -g wheel -m 644 config/config.conf "$base/config.conf"; fi
 install -o root -g wheel -m 644 "config/$label.plist" "$plist"
 install -o root -g wheel -m 644 "config/$watchdog_label.plist" "$watchdog_plist"

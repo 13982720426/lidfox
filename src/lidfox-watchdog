@@ -47,7 +47,12 @@ is_daemon_alive() {
   local launchd_pid
   launchd_pid=$(launchctl print "system/$daemon_label" 2>/dev/null | awk '$1=="pid"{print $3;exit}')
   [[ -n "$launchd_pid" && "$launchd_pid" =~ ^[0-9]+$ ]] && return 0
-  [[ -n "$pid" && "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null
+  if [[ -n "$pid" && "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
+    local cmd
+    cmd=$(ps -p "$pid" -o command= 2>/dev/null || true)
+    [[ "$cmd" == *"/lidfox"* ]] && return 0
+  fi
+  return 1
 }
 
 battery_profile() {

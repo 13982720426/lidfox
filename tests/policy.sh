@@ -142,4 +142,28 @@ reset; p=90; heartbeat="$tmp/missing/heartbeat"
 step 100 2>/dev/null; check "$heartbeat_failed/$flag" '1/0'
 step 105 2>/dev/null; check "$heartbeat_failed/$flag" '1/0'
 heartbeat=$tmp/heartbeat; step 110; check "$heartbeat_failed/$flag" '0/1'
+
+# Display policy decoupling tests
+reset; p=90
+echo 'DISPLAY_MODE=always-on' > "$config_file"; step 100
+check "$flag/$DISPLAY_MODE" '1/always-on'
+should_keep_display_awake || { echo "FAIL: always-on should keep display awake" >&2; exit 1; }
+
+echo 'DISPLAY_MODE=system' > "$config_file"; step 105
+check "$flag/$DISPLAY_MODE" '1/system'
+if should_keep_display_awake; then echo "FAIL: system mode must not keep display awake" >&2; exit 1; fi
+grep -q 'display_mode=system ' "$heartbeat"
+
+echo 'DISPLAY_MODE=lid-off' > "$config_file"; l=Yes; step 110
+check "$flag/$DISPLAY_MODE" '1/lid-off'
+if should_keep_display_awake; then echo "FAIL: lid-off with lid closed must release display" >&2; exit 1; fi
+l=No; step 115
+check "$flag/$DISPLAY_MODE" '1/lid-off'
+should_keep_display_awake || { echo "FAIL: lid-off with lid open should keep display awake" >&2; exit 1; }
+
+if parse_config 'DISPLAY_MODE=bogus' >/dev/null 2>&1; then
+  echo "FAIL: invalid DISPLAY_MODE should fail" >&2; exit 1
+fi
+check "$(LIDFOX_TEST_CONFIG="$config_file" ./src/lidfox display mode)" 'lid-off'
+
 echo "PASS $count checks + invalid config, segment and rotation tests"

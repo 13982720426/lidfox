@@ -10,13 +10,13 @@ log=/var/log/lidfox.log
 battery_log=/var/log/lidfox-battery.log
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-version=1.3.0
+version=1.4.0
 # 源码目录只允许只读命令，避免误启动第二个守护程序。
 heartbeat="$base/heartbeat"
 config_seen=0
 config_health=defaults
 defaults(){
-  effective_deep=20 ENABLE_DEEP_SAVE=1 DEEP_SAVE_THRESHOLD=20 LOW_BATTERY_THRESHOLD=20 ENABLE_ACTIVE_SLEEP=1 SLEEP_GRACE_SECONDS=10
+  DISPLAY_MODE=always-on effective_deep=20 ENABLE_DEEP_SAVE=1 DEEP_SAVE_THRESHOLD=20 LOW_BATTERY_THRESHOLD=20 ENABLE_ACTIVE_SLEEP=1 SLEEP_GRACE_SECONDS=10
   WAKE_RECHECK_COOLDOWN=30 CHECK_INTERVAL=5 THERMAL_THRESHOLD=2
   THERMAL_RESUME_THRESHOLD=1 LOG_MAX_BYTES=1048576 LOG_KEEP_FILES=5
 }
@@ -29,6 +29,12 @@ parse_config() (
   while IFS= read -r line || [[ -n "$line" ]]; do
     line="${line%%#*}"
     [[ "$line" =~ ^[[:space:]]*$ ]] && continue
+    if [[ "$line" =~ ^[[:space:]]*DISPLAY_MODE[[:space:]]*=[[:space:]]*(always-on|system|lid-off)[[:space:]]*$ ]]; then
+      [[ "$keys" != *" DISPLAY_MODE "* ]] || exit 1
+      keys="${keys}DISPLAY_MODE "
+      DISPLAY_MODE=${BASH_REMATCH[1]}
+      continue
+    fi
     [[ "$line" =~ ^[[:space:]]*([A-Z_]+)[[:space:]]*=[[:space:]]*([0-9]{1,10})[[:space:]]*$ ]] || exit 1
     key=${BASH_REMATCH[1]}
     val=$((10#${BASH_REMATCH[2]}))
@@ -49,7 +55,7 @@ parse_config() (
     printf -v "$key" '%d' "$val"
   done <<< "$1"
   (( THERMAL_THRESHOLD == 0 || THERMAL_RESUME_THRESHOLD < THERMAL_THRESHOLD )) || exit 1
-  echo "$LOW_BATTERY_THRESHOLD $DEEP_SAVE_THRESHOLD $ENABLE_ACTIVE_SLEEP $SLEEP_GRACE_SECONDS $WAKE_RECHECK_COOLDOWN $CHECK_INTERVAL $THERMAL_THRESHOLD $THERMAL_RESUME_THRESHOLD $LOG_MAX_BYTES $LOG_KEEP_FILES $ENABLE_DEEP_SAVE"
+  echo "$LOW_BATTERY_THRESHOLD $DEEP_SAVE_THRESHOLD $ENABLE_ACTIVE_SLEEP $SLEEP_GRACE_SECONDS $WAKE_RECHECK_COOLDOWN $CHECK_INTERVAL $THERMAL_THRESHOLD $THERMAL_RESUME_THRESHOLD $LOG_MAX_BYTES $LOG_KEEP_FILES $ENABLE_DEEP_SAVE $DISPLAY_MODE"
 )
 
 load_config(){
@@ -58,16 +64,16 @@ load_config(){
     if ((config_seen)) && [[ "$config_text" == "$content" ]]; then [[ "$config_health" == ok ]]; return; fi
     config_seen=1 config_text="$content"
     if parsed=$(parse_config "$content"); then
-      read -r LOW_BATTERY_THRESHOLD DEEP_SAVE_THRESHOLD ENABLE_ACTIVE_SLEEP SLEEP_GRACE_SECONDS WAKE_RECHECK_COOLDOWN CHECK_INTERVAL THERMAL_THRESHOLD THERMAL_RESUME_THRESHOLD LOG_MAX_BYTES LOG_KEEP_FILES ENABLE_DEEP_SAVE <<< "$parsed"
+      read -r LOW_BATTERY_THRESHOLD DEEP_SAVE_THRESHOLD ENABLE_ACTIVE_SLEEP SLEEP_GRACE_SECONDS WAKE_RECHECK_COOLDOWN CHECK_INTERVAL THERMAL_THRESHOLD THERMAL_RESUME_THRESHOLD LOG_MAX_BYTES LOG_KEEP_FILES ENABLE_DEEP_SAVE DISPLAY_MODE <<< "$parsed"
       effective_deep=$((DEEP_SAVE_THRESHOLD > LOW_BATTERY_THRESHOLD ? DEEP_SAVE_THRESHOLD : LOW_BATTERY_THRESHOLD))
       config_health=ok
-      if [[ "$running" == 1 ]]; then record INFO "config loaded: threshold=$LOW_BATTERY_THRESHOLD deep_threshold=$DEEP_SAVE_THRESHOLD interval=$CHECK_INTERVAL thermal=$THERMAL_THRESHOLD/$THERMAL_RESUME_THRESHOLD"; fi
+      if [[ "${running:-0}" == 1 ]]; then record INFO "config loaded: threshold=$LOW_BATTERY_THRESHOLD deep_threshold=$DEEP_SAVE_THRESHOLD display_mode=$DISPLAY_MODE interval=$CHECK_INTERVAL thermal=$THERMAL_THRESHOLD/$THERMAL_RESUME_THRESHOLD"; fi
       return 0
     fi
   else
     config_seen=0
   fi
-  if [[ "$running" == 1 && "$config_health" != invalid ]]; then record ERROR "invalid or missing config; keeping last valid settings"; fi
+  if [[ "${running:-0}" == 1 && "$config_health" != invalid ]]; then record ERROR "invalid or missing config; keeping last valid settings"; fi
   config_health=invalid
   return 1
 }
@@ -179,12 +185,21 @@ readpower(){ parse_power "$(pmset -g batt)"; }
 is_paused(){ [[ -f "$base/paused" ]]; }
 request_sleep(){ pmset sleepnow; }
 setflag(){ pmset -a disablesleep "$1"; }
+should_keep_display_awake(){
+  ((want)) || return 1
+  case "$DISPLAY_MODE" in
+    always-on) return 0 ;;
+    system) return 1 ;;
+    lid-off) [[ "$lid" != Yes ]] ;;
+    *) return 1 ;;
+  esac
+}
 manage_display(){
-  if ((want)); then
+  if should_keep_display_awake; then
     if [[ -z "$display_pid" ]] || ! kill -0 "$display_pid" 2>/dev/null; then
       /usr/bin/caffeinate -d -w "$$" &
       display_pid=$!
-      record INFO "display request started pid=$display_pid"
+      record INFO "display request started pid=$display_pid mode=$DISPLAY_MODE"
     fi
   else stop_display; fi
 }
@@ -359,7 +374,7 @@ active_sleep(){
 }
 
 heartbeat_write(){
-  local report="pid=$$ version=$version policy=$reason thermal=$therm_name config=$config_health interval=$CHECK_INTERVAL threshold=$LOW_BATTERY_THRESHOLD flag=$actual display=${display_pid:-off} attempts=$attempts deep_enabled=$ENABLE_DEEP_SAVE deep_threshold=$effective_deep deep=$deep"
+  local report="pid=$$ version=$version policy=$reason thermal=$therm_name config=$config_health interval=$CHECK_INTERVAL threshold=$LOW_BATTERY_THRESHOLD flag=$actual display=${display_pid:-off} display_mode=$DISPLAY_MODE attempts=$attempts deep_enabled=$ENABLE_DEEP_SAVE deep_threshold=$effective_deep deep=$deep"
   if [[ ! -s "$heartbeat" || "$report" != "$last_report" ]] || ((now-last_heartbeat>=15 || now<last_heartbeat)); then
     if ! (printf '%s %s\n' "$now" "$report" > "$heartbeat.new" && mv -f "$heartbeat.new" "$heartbeat"); then
       record ERROR 'heartbeat write failed'
@@ -413,35 +428,241 @@ tick(){
   active_sleep
 }
 
-status(){
-  local pid ts report age interval health=STOPPED
-  pid=$(launchctl print "system/$label" 2>/dev/null | awk '$1=="pid"{print $3;exit}')
-  if [[ -n "$pid" ]]; then health=STARTING_OR_STALE; fi
-  if [[ -r "$heartbeat" ]]; then
-    read -r ts report < "$heartbeat"
-    if [[ "$ts" =~ ^[1-9][0-9]{0,10}$ ]]; then age=$(($(clock)-ts)); else age=-1; fi
-    interval=${report#*interval=}; interval=${interval%% *}
-    if [[ -n "$pid" && "$report" == "pid=$pid "* && "$interval" =~ ^[1-9][0-9]?$ ]] && ((age>=0 && age<30+3*interval)); then health=RUNNING; fi
+json_escape(){
+  local s=$1
+  s=${s//\\/\\\\}
+  s=${s//\"/\\\"}
+  s=${s//$'\n'/\\n}
+  s=${s//$'\r'/}
+  printf '%s' "$s"
+}
+
+report_field(){
+  local rep=$1 key=$2 def=${3:-}
+  if [[ "$rep" == *"$key="* ]]; then
+    local v=${rep#*"$key="}
+    echo "${v%% *}"
+  else
+    echo "$def"
   fi
-  echo "LidFox v$version Daemon=$health HeartbeatAge=${age:-unknown}s"
-  echo "LastReport: ${report:-none}"
-  local wp wt wid wa wh=STOPPED
-  wp=$(launchctl print system/org.lidfox.watchdog 2>/dev/null | awk '$1=="pid"{print $3;exit}')
-  if [[ "$wp" =~ ^[1-9][0-9]*$ ]]; then
-    wh=STARTING_OR_STALE
-    if [[ -r "$base/watchdog.heartbeat" ]] && read -r wt wid < "$base/watchdog.heartbeat" &&
-       [[ "$wp" == "$wid" && "$wt" =~ ^[1-9][0-9]{0,10}$ ]]; then
-      wa=$(($(clock)-wt))
-      if ((wa>=0 && wa<45)); then wh=RUNNING; fi
+}
+
+collect_runtime_status(){
+  st_daemon_pid=$(launchctl print "system/$label" 2>/dev/null | awk '$1=="pid"{print $3;exit}')
+  st_daemon_health=STOPPED st_daemon_age=-1 st_report=''
+  if [[ -n "$st_daemon_pid" ]]; then st_daemon_health=STARTING_OR_STALE; fi
+  if [[ -r "$heartbeat" ]]; then
+    local ts
+    read -r ts st_report < "$heartbeat" || true
+    if [[ "$ts" =~ ^[1-9][0-9]{0,10}$ ]]; then st_daemon_age=$(($(clock)-ts)); fi
+    local interval
+    interval=$(report_field "$st_report" interval "")
+    if [[ -n "$st_daemon_pid" && "$st_report" == "pid=$st_daemon_pid "* && "$interval" =~ ^[1-9][0-9]?$ ]] &&
+       ((st_daemon_age>=0 && st_daemon_age<30+3*interval)); then
+      st_daemon_health=RUNNING
     fi
   fi
-  echo "Watchdog=$wh pid=${wp:-none} HeartbeatAge=${wa:-unknown}s"
+  st_watchdog_pid=$(launchctl print system/org.lidfox.watchdog 2>/dev/null | awk '$1=="pid"{print $3;exit}')
+  st_watchdog_health=STOPPED st_watchdog_age=-1
+  if [[ "$st_watchdog_pid" =~ ^[1-9][0-9]*$ ]]; then
+    st_watchdog_health=STARTING_OR_STALE
+    local wt wid
+    if [[ -r "$base/watchdog.heartbeat" ]] && read -r wt wid < "$base/watchdog.heartbeat" &&
+       [[ "$st_watchdog_pid" == "$wid" && "$wt" =~ ^[1-9][0-9]{0,10}$ ]]; then
+      st_watchdog_age=$(($(clock)-wt))
+      if ((st_watchdog_age>=0 && st_watchdog_age<45)); then st_watchdog_health=RUNNING; fi
+    fi
+  fi
+  read -r st_src st_pct <<< "$(readpower)"
+  st_flag=$(readflag)
+  st_lid=$(readlid)
+  read -r st_therm_lvl st_therm_name <<< "$(read_thermal)"
+  st_paused=0
+  if is_paused; then st_paused=1; fi
+}
+
+status(){
+  local json=0
+  [[ "${1:-}" == "--json" ]] && json=1
+  read_active_config
+  collect_runtime_status
+  if ((json)); then
+    local pol="unknown" dmode="$DISPLAY_MODE" dpid="off" dstate="unknown" dthresh="$effective_deep" sthresh="$LOW_BATTERY_THRESHOLD" chealth="unknown"
+    local last_pol last_deep
+    last_pol=$(report_field "$st_report" policy "unknown")
+    last_deep=$(report_field "$st_report" deep "unknown")
+    if [[ "$st_daemon_health" == RUNNING ]]; then
+      pol=$last_pol
+      dmode=$(report_field "$st_report" display_mode "$DISPLAY_MODE")
+      dpid=$(report_field "$st_report" display "off")
+      dstate=$last_deep
+      dthresh=$(report_field "$st_report" deep_threshold "$effective_deep")
+      sthresh=$(report_field "$st_report" threshold "$LOW_BATTERY_THRESHOLD")
+      chealth=$(report_field "$st_report" config "$config_health")
+    fi
+    printf '{"version":"%s","daemon":{"status":"%s","pid":%s,"heartbeatAge":%s},"watchdog":{"status":"%s","pid":%s,"heartbeatAge":%s},"powerSource":"%s","batteryPct":%s,"lidClosed":"%s","sleepDisabled":%s,"thermalState":"%s","paused":%s,"policy":"%s","displayMode":"%s","displayPid":"%s","deepSave":"%s","deepSaveThreshold":%s,"lowBatteryThreshold":%s,"configHealth":"%s","configured":{"displayMode":"%s","deepSaveThreshold":%s,"lowBatteryThreshold":%s,"configHealth":"%s"},"lastReport":{"policy":"%s","deepSave":"%s","heartbeatAge":%s}}\n' \
+      "$(json_escape "$version")" \
+      "$(json_escape "$st_daemon_health")" "${st_daemon_pid:-null}" "$st_daemon_age" \
+      "$(json_escape "$st_watchdog_health")" "${st_watchdog_pid:-null}" "$st_watchdog_age" \
+      "$(json_escape "$st_src")" "${st_pct:--1}" "$(json_escape "$st_lid")" \
+      "${st_flag:-null}" "$(json_escape "$st_therm_name")" \
+      "$( ((st_paused)) && echo true || echo false )" \
+      "$(json_escape "$pol")" "$(json_escape "$dmode")" "$(json_escape "$dpid")" \
+      "$(json_escape "$dstate")" "$dthresh" "$sthresh" "$(json_escape "$chealth")" \
+      "$(json_escape "$DISPLAY_MODE")" "$effective_deep" "$LOW_BATTERY_THRESHOLD" "$(json_escape "$config_health")" \
+      "$(json_escape "$last_pol")" "$(json_escape "$last_deep")" "$st_daemon_age"
+    [[ "$st_daemon_health" == RUNNING && "$st_watchdog_health" == RUNNING ]]
+    return
+  fi
+  local age_str=unknown wa_str=unknown
+  ((st_daemon_age >= 0)) && age_str="${st_daemon_age}s"
+  ((st_watchdog_age >= 0)) && wa_str="${st_watchdog_age}s"
+  echo "LidFox v$version Daemon=$st_daemon_health HeartbeatAge=$age_str"
+  echo "LastReport: ${st_report:-none}"
+  echo "Watchdog=$st_watchdog_health pid=${st_watchdog_pid:-none} HeartbeatAge=$wa_str"
   pmset -g batt
-  echo "SleepDisabled=$(readflag) LidClosed=$(readlid) ThermalState=$(read_thermal)"
-  if is_paused; then echo "Pause requested"; fi
+  echo "SleepDisabled=${st_flag:-unknown} LidClosed=$st_lid ThermalState=$st_therm_lvl $st_therm_name"
+  if ((st_paused)); then echo "Pause requested"; fi
   if [[ -f "$battery_log" ]]; then tail -5 "$battery_log"; fi
-  tail -8 "$log"
-  [[ "$health" == RUNNING && "$wh" == RUNNING ]]
+  if [[ -f "$log" ]]; then tail -8 "$log"; fi
+  [[ "$st_daemon_health" == RUNNING && "$st_watchdog_health" == RUNNING ]]
+}
+
+read_active_config(){
+  local cfg="${LIDFOX_TEST_CONFIG:-$config_file}"
+  [[ -r "$cfg" ]] || cfg="$script_dir/../config/config.conf"
+  load_config "$cfg" >/dev/null 2>&1 || defaults
+}
+
+explain_cmd(){
+  local json=0
+  [[ "${1:-}" == "--json" ]] && json=1
+  read_active_config
+  local src pct lid therm_lvl therm_name paused=0 therm_active=0 want reason decision next_tr deep_now=0 disp_now=0
+  if [[ -n "${LIDFOX_TEST_POWER:-}" ]]; then
+    read -r src pct <<< "$(parse_power "$LIDFOX_TEST_POWER")"
+  else
+    read -r src pct <<< "$(readpower)"
+  fi
+  lid="${LIDFOX_TEST_LID:-$(readlid)}"
+  if [[ -n "${LIDFOX_TEST_THERMAL:-}" ]]; then
+    therm_lvl=$LIDFOX_TEST_THERMAL therm_name="simulated"
+  else
+    read -r therm_lvl therm_name <<< "$(read_thermal)"
+  fi
+  if [[ -n "${LIDFOX_TEST_PAUSED:-}" ]]; then
+    paused=$LIDFOX_TEST_PAUSED
+  elif is_paused; then
+    paused=1
+  fi
+  collect_runtime_status
+  if ((THERMAL_THRESHOLD > 0 && (therm_lvl < 0 || therm_lvl >= THERMAL_THRESHOLD))); then
+    therm_active=1
+  elif ((THERMAL_THRESHOLD > 0 && therm_lvl > THERMAL_RESUME_THRESHOLD)) &&
+       [[ "$st_daemon_health" == RUNNING && "$st_report" == *" policy=thermal_protection "* ]]; then
+    therm_active=1
+  fi
+  read -r want reason <<< "$(evaluate_policy "$src" "$pct" "$therm_active" "$paused")"
+  if ((want)); then
+    decision="KEEP_AWAKE"
+  else
+    case "$reason" in
+      paused) decision="PAUSED" ;;
+      thermal_protection) decision="THERMAL_THROTTLE" ;;
+      low_battery)
+        if ((ENABLE_ACTIVE_SLEEP)) && [[ "$lid" == Yes ]]; then decision="LOW_BATTERY_SLEEP"
+        else decision="ALLOW_SLEEP"; fi ;;
+      *) decision="ALLOW_SLEEP" ;;
+    esac
+  fi
+  if (( !paused && ENABLE_DEEP_SAVE )) && deep_eligible "$src" "$pct" "$lid"; then deep_now=1; fi
+  local deep_actual=0
+  if [[ "$st_daemon_health" == RUNNING && "$st_report" == *" deep=active"* ]]; then
+    deep_actual=1
+  fi
+  if should_keep_display_awake; then disp_now=1; fi
+  if ((paused)); then
+    next_tr="Resume daemon -> Re-evaluate policy"
+  elif ((therm_active)); then
+    next_tr="Thermal <= $THERMAL_RESUME_THRESHOLD -> Resume keep-awake"
+  elif [[ "$src" == Battery && "$pct" -le "$LOW_BATTERY_THRESHOLD" ]]; then
+    next_tr="AC power or battery > $LOW_BATTERY_THRESHOLD% -> Keep awake"
+  elif ((ENABLE_DEEP_SAVE)) && [[ "$src" == Battery && "$pct" -gt "$effective_deep" && "$effective_deep" -gt "$LOW_BATTERY_THRESHOLD" ]]; then
+    next_tr="Battery <= $effective_deep% (lid closed) -> Deep Save"
+  elif ((ENABLE_ACTIVE_SLEEP)); then
+    next_tr="Battery <= $LOW_BATTERY_THRESHOLD% (lid closed) -> Active Sleep"
+  else
+    next_tr="Battery <= $LOW_BATTERY_THRESHOLD% -> Release keep-awake (allow system sleep)"
+  fi
+  if ((json)); then
+    printf '{"decision":"%s","reason":"%s","powerSource":"%s","batteryPct":%s,"lidClosed":"%s","thermalState":"%s","paused":%s,"displayMode":"%s","displayKeepAwake":%s,"deepSaveEnabled":%s,"deepSaveActive":%s,"deepSaveActual":%s,"deepSaveThreshold":%s,"lowBatteryThreshold":%s,"activeSleepEnabled":%s,"nextTransition":"%s"}\n' \
+      "$decision" "$reason" "$(json_escape "$src")" "${pct:--1}" "$(json_escape "$lid")" \
+      "$(json_escape "$therm_name")" "$( ((paused)) && echo true || echo false )" \
+      "$(json_escape "$DISPLAY_MODE")" "$( ((disp_now)) && echo true || echo false )" \
+      "$( ((ENABLE_DEEP_SAVE)) && echo true || echo false )" \
+      "$( ((deep_now)) && echo true || echo false )" "$( ((deep_actual)) && echo true || echo false )" \
+      "$effective_deep" "$LOW_BATTERY_THRESHOLD" \
+      "$( ((ENABLE_ACTIVE_SLEEP)) && echo true || echo false )" "$(json_escape "$next_tr")"
+    return 0
+  fi
+  echo "Current decision: $decision ($reason)"
+  echo "Power source: $src"
+  echo "Battery: ${pct}%"
+  echo "Lid: $lid"
+  echo "Thermal: $therm_name"
+  echo "Display mode: $DISPLAY_MODE (keepAwake=$( ((disp_now)) && echo yes || echo no ))"
+  echo "Deep Save: $( ((deep_now)) && echo active || echo inactive ) (threshold=${effective_deep}%)"
+  echo "Low battery sleep threshold: ${LOW_BATTERY_THRESHOLD}% (activeSleep=$( ((ENABLE_ACTIVE_SLEEP)) && echo on || echo off ))"
+  echo "Next transition: $next_tr"
+}
+
+external_assertions(){
+  pmset -g assertions 2>/dev/null | awk '
+    /pid [0-9]+\(/ && /(PreventUserIdleSystemSleep|PreventSystemSleep)/ {
+      line=$0
+      if (line !~ /\((caffeinate|lidfox|powerd|WindowServer|runningboardd|UserEventAgent|dasd|mds|backupd|apsd|coreaudiod)\)/) print line
+    }'
+}
+
+doctor_cmd(){
+  local json=0 fail=0 overall="healthy"
+  [[ "${1:-}" == "--json" ]] && json=1
+  local cfg_status=ok therm_status=ok daemon_status=ok watchdog_status=ok conflict_status=ok assert_status=ok
+  local cfg_path="${LIDFOX_TEST_CONFIG:-$config_file}"
+  [[ -r "$cfg_path" ]] || cfg_path="$script_dir/../config/config.conf"
+  if ! load_config "$cfg_path" >/dev/null 2>&1; then cfg_status=fail fail=1; fi
+  if [[ ! -x "$base/thermal-check" && ! -x "$script_dir/../build/thermal-check" ]]; then therm_status=warn; fi
+  collect_runtime_status
+  [[ "$st_daemon_health" == RUNNING ]] || { daemon_status=fail; fail=1; }
+  [[ "$st_watchdog_health" == RUNNING ]] || { watchdog_status=fail; fail=1; }
+  local conflicts="" c
+  for c in /Library/LaunchDaemons/*[Ll]id[Gg]uard*.plist; do
+    [[ -e "$c" ]] && conflicts="${conflicts:+$conflicts, }$c"
+  done
+  [[ -z "$conflicts" ]] || { conflict_status=fail fail=1; }
+  local ext_asserts
+  ext_asserts=$(external_assertions | head -n 5 | tr '\n' ';' | sed 's/;$//')
+  [[ -z "$ext_asserts" ]] || assert_status=warn
+  if ((fail)); then
+    overall="unhealthy"
+  elif [[ "$therm_status" == warn || "$assert_status" == warn ]]; then
+    overall="degraded"
+  fi
+  if ((json)); then
+    printf '{"healthy":%s,"status":"%s","checks":{"config":"%s","thermalCheck":"%s","daemon":"%s","watchdog":"%s","conflictingDaemons":"%s","externalAssertions":"%s"},"conflicts":"%s","externalAssertions":"%s"}\n' \
+      "$( ((fail==0)) && echo true || echo false )" "$overall" \
+      "$cfg_status" "$therm_status" "$daemon_status" "$watchdog_status" "$conflict_status" "$assert_status" \
+      "$(json_escape "$conflicts")" "$(json_escape "$ext_asserts")"
+    return "$fail"
+  fi
+  echo "LidFox doctor (v$version) status=$overall"
+  echo "  config: $cfg_status ($cfg_path)"
+  echo "  thermal-check: $therm_status"
+  echo "  daemon: $daemon_status ($st_daemon_health)"
+  echo "  watchdog: $watchdog_status ($st_watchdog_health)"
+  echo "  conflicting-daemons: $conflict_status${conflicts:+ ($conflicts)}"
+  echo "  external-assertions: $assert_status${ext_asserts:+ ($ext_asserts)}"
+  return "$fail"
 }
 
 main(){
@@ -453,7 +674,28 @@ main(){
      evaluate_policy "$src" "$pct" "${LIDFOX_TEST_THERMAL:-0}" "${LIDFOX_TEST_PAUSED:-0}"
      return ;;
    validate) load_config "${2:-$config_file}" || { echo '配置文件缺失或无效' >&2; return 1; }; return 0 ;;
-   status) status; return ;;
+   status) status "${2:-}"; return ;;
+   explain) explain_cmd "${2:-}"; return ;;
+   doctor) doctor_cmd "${2:-}"; return ;;
+   mcp)
+     local mcp_bin="$base/lidfox-mcp"
+     [[ -x "$mcp_bin" ]] || mcp_bin="$script_dir/../build/lidfox-mcp"
+     exec "$mcp_bin" ;;
+   menu)
+     local menu_app="$base/LidFox.app"
+     [[ -d "$menu_app" ]] || menu_app="$script_dir/../build/LidFox.app"
+     open "$menu_app"
+     return ;;
+   display)
+     case "${2:-}" in
+       mode)
+         load_config "${LIDFOX_TEST_CONFIG:-$config_file}" >/dev/null 2>&1 || defaults
+         echo "$DISPLAY_MODE"
+         return 0 ;;
+       off) pmset displaysleepnow; return ;;
+       wake) /usr/bin/caffeinate -u -t 2; return ;;
+       *) echo 'Usage: lidfox display {mode|off|wake}' >&2; return 2 ;;
+     esac ;;
  esac
  [[ "$script_dir" == "$base" ]] || { echo "Use the installed daemon for this command" >&2; return 1; }
  [[ $EUID == 0 ]] || { echo '请使用 sudo'; return 1; }
@@ -466,7 +708,8 @@ main(){
      restore_profile || return 1
      original=$(cat "$base/original") || return 1
      [[ "$original" == 0 || "$original" == 1 ]] && setflag "$original" || return 1
-     rm -f "$base/watchdog.heartbeat" "$base/watchdog.heartbeat.new" "$base/original" "$base/deep.original.new" "$plist" /Library/LaunchDaemons/org.lidfox.watchdog.plist "$base/paused" "$base/config.conf" "$base/thermal-check" "$heartbeat" "$heartbeat.new" "$base/lidfox" "$base/lidfox-watchdog" || return 1
+     rm -rf "$base/LidFox.app"
+     rm -f "$base/watchdog.heartbeat" "$base/watchdog.heartbeat.new" "$base/original" "$base/deep.original.new" "$plist" /Library/LaunchDaemons/org.lidfox.watchdog.plist "$base/paused" "$base/config.conf" "$base/thermal-check" "$base/lidfox-core" "$base/lidfox-ctl" "$base/lidfox-sched" "$base/lidfox-power" "$base/lidfox-mcp" "$base/lidfox-menu" "$base/.DS_Store" "$heartbeat" "$heartbeat.new" "$base/lidfox" "$base/lidfox-watchdog" || return 1
      rmdir "$base" ;;
    run)
      running=1
