@@ -87,7 +87,7 @@ grep -q 'source=AC.*discharge=NA' "$battery_log"
 LOG_MAX_BYTES=1 LOG_KEEP_FILES=2
 for i in 1 2 3 4; do record INFO "$i"; done
 [[ -f "$log.2" && ! -f "$log.3" ]]
-reset; step 100; now=110; p=21; active_sleep; check "$pending" 0
+reset; step 100; now=110; p=23; active_sleep; check "$pending" 0
 reset; step 100; now=110; p=-1; active_sleep; check "$pending" 0
 reset; step 100; now=110; echo 'ENABLE_ACTIVE_SLEEP=0' > "$config_file"; active_sleep; check "$pending" 0
 reset; step 100; step 110; step 115; s=AC; step 120; check "$due/$attempts/$flag" 0/0/1
@@ -165,5 +165,37 @@ if parse_config 'DISPLAY_MODE=bogus' >/dev/null 2>&1; then
   echo "FAIL: invalid DISPLAY_MODE should fail" >&2; exit 1
 fi
 check "$(LIDFOX_TEST_CONFIG="$config_file" ./src/lidfox display mode)" 'lid-off'
+
+# Battery hysteresis (one-way: enter at threshold, exit strictly above threshold + BATTERY_HYSTERESIS)
+reset
+printf 'DEEP_SAVE_THRESHOLD=40\nLOW_BATTERY_THRESHOLD=20\nBATTERY_HYSTERESIS=2\n' > "$config_file"
+l=Yes; s=Battery
+p=41; step 100; check "$deep/$flag" 'off/1'
+p=40; step 105; check "$deep/$flag" 'active/1'
+p=41; step 110; check "$deep/$flag" 'active/1'
+p=42; step 115; check "$deep/$flag" 'active/1'
+p=43; step 120; check "$deep/$flag" 'off/1'
+
+p=21; step 125; check "$flag/$reason" '1/battery_ok'
+p=20; step 130; check "$flag/$reason" '0/low_battery'
+p=21; step 135; check "$flag/$reason" '0/low_battery'
+p=22; step 140; check "$flag/$reason" '0/low_battery'
+p=23; step 145; check "$flag/$reason" '1/battery_ok'
+
+# AC clears latched hysteresis immediately
+p=20; step 150; check "$flag" 0
+s=AC; p=21; step 155; check "$flag/$reason" '1/ac_power'
+s=Battery; p=21; step 160; check "$flag/$reason" '1/battery_ok'
+
+# Travel mode stays active when enabled with lid open, keeps releasing after lid close, and auto-resumes on lid open
+reset; s=Battery; p=80; l=No
+step 100; check "$flag" 1
+touch "$base/travel"
+step 105; check "$flag/$reason" '0/travel'
+[[ -f "$base/travel" ]] || { echo "FAIL: travel marker cleared while lid still open" >&2; exit 1; }
+l=Yes; step 110; check "$flag/$reason" '0/travel'
+[[ -f "$base/travel" ]] || { echo "FAIL: travel marker removed while lid closed" >&2; exit 1; }
+l=No; step 115; check "$flag/$reason" '1/battery_ok'
+[[ ! -f "$base/travel" ]] || { echo "FAIL: travel marker not cleared on lid open" >&2; exit 1; }
 
 echo "PASS $count checks + invalid config, segment and rotation tests"

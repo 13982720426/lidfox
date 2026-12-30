@@ -76,7 +76,7 @@ func handleJSONRPC(_ line: String) -> String? {
             "id": id,
             "result": [
                 "protocolVersion": "2024-11-05",
-                "serverInfo": ["name": "lidfox-mcp", "version": "1.4.1"],
+                "serverInfo": ["name": "lidfox-mcp", "version": "1.5.0"],
                 "capabilities": ["tools": ["listChanged": false]]
             ]
         ])

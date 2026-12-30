@@ -8,15 +8,23 @@ plist=/Library/LaunchDaemons/$label.plist
 config_file="$base/config.conf"
 log=/var/log/lidfox.log
 battery_log=/var/log/lidfox-battery.log
-script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+real_source="${BASH_SOURCE[0]}"
+while [[ -L "$real_source" ]]; do
+  link_dir="$(cd "$(dirname "$real_source")" && pwd)"
+  real_source="$(readlink "$real_source")"
+  [[ "$real_source" == /* ]] || real_source="$link_dir/$real_source"
+done
+script_dir="$(cd "$(dirname "$real_source")" && pwd)"
 
-version=1.4.1
+version=1.5.0
 # 源码目录只允许只读命令，避免误启动第二个守护程序。
 heartbeat="$base/heartbeat"
 config_seen=0
 config_health=defaults
+low_batt_latched=0
+deep_save_latched=0
 defaults(){
-  DISPLAY_MODE=always-on effective_deep=20 ENABLE_DEEP_SAVE=1 DEEP_SAVE_THRESHOLD=20 LOW_BATTERY_THRESHOLD=20 ENABLE_ACTIVE_SLEEP=1 SLEEP_GRACE_SECONDS=10
+  DISPLAY_MODE=always-on effective_deep=20 ENABLE_DEEP_SAVE=1 DEEP_SAVE_THRESHOLD=20 LOW_BATTERY_THRESHOLD=20 BATTERY_HYSTERESIS=2 ENABLE_ACTIVE_SLEEP=1 SLEEP_GRACE_SECONDS=10
   WAKE_RECHECK_COOLDOWN=30 CHECK_INTERVAL=5 THERMAL_THRESHOLD=2
   THERMAL_RESUME_THRESHOLD=1 LOG_MAX_BYTES=1048576 LOG_KEEP_FILES=5
 }
@@ -42,6 +50,7 @@ parse_config() (
     keys="$keys$key "
     case "$key" in
       LOW_BATTERY_THRESHOLD|DEEP_SAVE_THRESHOLD) min=0 max=100 ;;
+      BATTERY_HYSTERESIS) min=0 max=10 ;;
       ENABLE_ACTIVE_SLEEP|ENABLE_DEEP_SAVE) min=0 max=1 ;;
       SLEEP_GRACE_SECONDS) min=0 max=600 ;;
       WAKE_RECHECK_COOLDOWN) min=5 max=600 ;;
@@ -55,7 +64,7 @@ parse_config() (
     printf -v "$key" '%d' "$val"
   done <<< "$1"
   (( THERMAL_THRESHOLD == 0 || THERMAL_RESUME_THRESHOLD < THERMAL_THRESHOLD )) || exit 1
-  echo "$LOW_BATTERY_THRESHOLD $DEEP_SAVE_THRESHOLD $ENABLE_ACTIVE_SLEEP $SLEEP_GRACE_SECONDS $WAKE_RECHECK_COOLDOWN $CHECK_INTERVAL $THERMAL_THRESHOLD $THERMAL_RESUME_THRESHOLD $LOG_MAX_BYTES $LOG_KEEP_FILES $ENABLE_DEEP_SAVE $DISPLAY_MODE"
+  echo "$LOW_BATTERY_THRESHOLD $DEEP_SAVE_THRESHOLD $BATTERY_HYSTERESIS $ENABLE_ACTIVE_SLEEP $SLEEP_GRACE_SECONDS $WAKE_RECHECK_COOLDOWN $CHECK_INTERVAL $THERMAL_THRESHOLD $THERMAL_RESUME_THRESHOLD $LOG_MAX_BYTES $LOG_KEEP_FILES $ENABLE_DEEP_SAVE $DISPLAY_MODE"
 )
 
 load_config(){
@@ -64,10 +73,15 @@ load_config(){
     if ((config_seen)) && [[ "$config_text" == "$content" ]]; then [[ "$config_health" == ok ]]; return; fi
     config_seen=1 config_text="$content"
     if parsed=$(parse_config "$content"); then
-      read -r LOW_BATTERY_THRESHOLD DEEP_SAVE_THRESHOLD ENABLE_ACTIVE_SLEEP SLEEP_GRACE_SECONDS WAKE_RECHECK_COOLDOWN CHECK_INTERVAL THERMAL_THRESHOLD THERMAL_RESUME_THRESHOLD LOG_MAX_BYTES LOG_KEEP_FILES ENABLE_DEEP_SAVE DISPLAY_MODE <<< "$parsed"
+      local prev_low=$LOW_BATTERY_THRESHOLD prev_deep=$effective_deep prev_hyst=$BATTERY_HYSTERESIS
+      read -r LOW_BATTERY_THRESHOLD DEEP_SAVE_THRESHOLD BATTERY_HYSTERESIS ENABLE_ACTIVE_SLEEP SLEEP_GRACE_SECONDS WAKE_RECHECK_COOLDOWN CHECK_INTERVAL THERMAL_THRESHOLD THERMAL_RESUME_THRESHOLD LOG_MAX_BYTES LOG_KEEP_FILES ENABLE_DEEP_SAVE DISPLAY_MODE <<< "$parsed"
       effective_deep=$((DEEP_SAVE_THRESHOLD > LOW_BATTERY_THRESHOLD ? DEEP_SAVE_THRESHOLD : LOW_BATTERY_THRESHOLD))
+      if ((LOW_BATTERY_THRESHOLD != prev_low || effective_deep != prev_deep || BATTERY_HYSTERESIS != prev_hyst)); then
+        low_batt_latched=0
+        deep_save_latched=0
+      fi
       config_health=ok
-      if [[ "${running:-0}" == 1 ]]; then record INFO "config loaded: threshold=$LOW_BATTERY_THRESHOLD deep_threshold=$DEEP_SAVE_THRESHOLD display_mode=$DISPLAY_MODE interval=$CHECK_INTERVAL thermal=$THERMAL_THRESHOLD/$THERMAL_RESUME_THRESHOLD"; fi
+      if [[ "${running:-0}" == 1 ]]; then record INFO "config loaded: threshold=$LOW_BATTERY_THRESHOLD deep_threshold=$DEEP_SAVE_THRESHOLD hysteresis=$BATTERY_HYSTERESIS display_mode=$DISPLAY_MODE interval=$CHECK_INTERVAL thermal=$THERMAL_THRESHOLD/$THERMAL_RESUME_THRESHOLD"; fi
       return 0
     fi
   else
@@ -142,10 +156,13 @@ read_thermal(){
 
 # 未知读数只撤销防睡眠，不能授权主动睡眠。低电量与热保护独立。
 evaluate_policy(){
-  local src=$1 pct=$2 therm=$3 paused=$4
+  local src=$1 pct=$2 therm=$3 paused=$4 travel=${5:-0}
+  local exit_low=$((LOW_BATTERY_THRESHOLD + BATTERY_HYSTERESIS))
+  ((exit_low > 100)) && exit_low=100
   if ((paused)); then echo '0 paused'
+  elif ((travel)); then echo '0 travel'
   elif [[ "$src" == Battery ]] && ((pct < 0 || pct > 100)); then echo '0 unknown_battery'
-  elif [[ "$src" == Battery ]] && ((pct <= LOW_BATTERY_THRESHOLD)); then echo '0 low_battery'
+  elif [[ "$src" == Battery ]] && ((pct <= LOW_BATTERY_THRESHOLD || (low_batt_latched && pct <= exit_low))); then echo '0 low_battery'
   elif ((therm)); then echo '0 thermal_protection'
   elif [[ "$src" == AC ]]; then echo '1 ac_power'
   elif [[ "$src" == Battery ]]; then echo '1 battery_ok'
@@ -183,6 +200,7 @@ clock(){ date +%s; }
 wake_stamp(){ sysctl -n kern.waketime 2>/dev/null; }
 readpower(){ parse_power "$(pmset -g batt)"; }
 is_paused(){ [[ -f "$base/paused" ]]; }
+is_travel(){ [[ -f "$base/travel" ]]; }
 request_sleep(){ pmset sleepnow; }
 setflag(){ pmset -a disablesleep "$1"; }
 should_keep_display_awake(){
@@ -229,8 +247,8 @@ restore_profile(){
 }
 sync_deep(){
   local file="$base/deep.original" old saved=""
-  if ((paused || !ENABLE_DEEP_SAVE)) || [[ "$config_health" != ok ]] || ! deep_eligible "$src" "$pct" "$lid"; then
-    deep=off deep_check=0 deep_tries=0
+  if ((paused || travel || !ENABLE_DEEP_SAVE)) || [[ "$config_health" != ok ]] || ! deep_eligible "$src" "$pct" "$lid"; then
+    deep=off deep_check=0 deep_tries=0 deep_save_latched=0
     restore_profile || deep=restore_pending
     return 0
   fi
@@ -273,6 +291,7 @@ sync_deep(){
 
 init_state(){
   deep=off deep_check=0 deep_tries=0
+  low_batt_latched=0 deep_save_latched=0 travel_saw_closed=0
   last_state='' thermal_throttled=0 thermal_valid=0 failures=0
   last_wake='' last_loop=0 pending=0 attempts=0 due=0
   prev_lid='' segment='' last_pct=-1 last_heartbeat=0
@@ -314,7 +333,7 @@ sync_flag(){
   actual=$(readflag)
   before=$actual
   if [[ "$actual" != "$want" ]]; then
-    if ((want)) && is_paused; then return; fi
+    if ((want)) && (is_paused || is_travel); then return; fi
     if ! setflag "$want"; then record ERROR "pmset failed target=$want"; fi
     actual=$(readflag)
     if [[ "$actual" != "$want" ]]; then record ERROR "verification failed target=$want actual=$actual"
@@ -326,16 +345,32 @@ sync_flag(){
 }
 reset_pending(){ pending=0 attempts=0 due=0; }
 eligible(){
+  local exit_low=$((LOW_BATTERY_THRESHOLD + BATTERY_HYSTERESIS))
+  ((exit_low > 100)) && exit_low=100
   [[ "$1" == Battery && "$3" == Yes ]] &&
-    ((ENABLE_ACTIVE_SLEEP && $2 >= 0 && $2 <= LOW_BATTERY_THRESHOLD))
+    ((ENABLE_ACTIVE_SLEEP && $2 >= 0 && ($2 <= LOW_BATTERY_THRESHOLD || (low_batt_latched && $2 <= exit_low))))
 }
 deep_eligible(){
   local thresh=$effective_deep
-  [[ "$1" == Battery && "$3" == Yes ]] && (($2 >= 0 && $2 <= thresh))
+  local exit_deep=$((thresh + BATTERY_HYSTERESIS))
+  ((exit_deep > 100)) && exit_deep=100
+  if [[ "$1" != Battery || "$3" != Yes ]] || (($2 < 0 || $2 > 100)); then
+    deep_save_latched=0
+    return 1
+  fi
+  if (($2 <= thresh)); then
+    deep_save_latched=1
+    return 0
+  fi
+  if ((deep_save_latched && $2 <= exit_deep)); then
+    return 0
+  fi
+  deep_save_latched=0
+  return 1
 }
 active_sleep(){
   local check_src check_pct check_lid delay result
-  if ((paused)) || ! eligible "$src" "$pct" "$lid"; then reset_pending; return; fi
+  if ((paused || travel)) || ! eligible "$src" "$pct" "$lid"; then reset_pending; return; fi
   if ((!pending)); then
     pending=1 due=$((now+SLEEP_GRACE_SECONDS))
     record PROTECT "low battery $pct% grace=${SLEEP_GRACE_SECONDS}s"
@@ -400,10 +435,33 @@ tick(){
   read -r src pct <<< "$(readpower)"
   lid=$(readlid)
   read -r therm_lvl therm_name <<< "$(read_thermal)"
-  paused=0
+  paused=0 travel=0
   if is_paused; then paused=1; fi
+  if is_travel; then
+    if [[ "$lid" == Yes ]]; then
+      travel_saw_closed=1
+      travel=1
+    elif ((travel_saw_closed)) && [[ "$lid" == No ]]; then
+      rm -f "$base/travel"
+      travel_saw_closed=0
+      record INFO 'travel mode cleared on lid open'
+    else
+      travel=1
+    fi
+  else
+    travel_saw_closed=0
+  fi
+  local exit_low=$((LOW_BATTERY_THRESHOLD + BATTERY_HYSTERESIS))
+  ((exit_low > 100)) && exit_low=100
+  if [[ "$src" != Battery ]] || ((pct < 0 || pct > 100)); then
+    low_batt_latched=0
+  elif ((pct <= LOW_BATTERY_THRESHOLD)); then
+    low_batt_latched=1
+  elif ((pct > exit_low)); then
+    low_batt_latched=0
+  fi
   update_thermal
-  read -r want reason <<< "$(evaluate_policy "$src" "$pct" "$thermal_throttled" "$paused")"
+  read -r want reason <<< "$(evaluate_policy "$src" "$pct" "$thermal_throttled" "$paused" "$travel")"
   if ((heartbeat_failed)); then
     if ! heartbeat_write; then
       setflag 0 || :
@@ -573,12 +631,14 @@ explain_cmd(){
        [[ "$st_daemon_health" == RUNNING && "$st_report" == *" policy=thermal_protection "* ]]; then
     therm_active=1
   fi
-  read -r want reason <<< "$(evaluate_policy "$src" "$pct" "$therm_active" "$paused")"
+  local travel_now=0
+  if is_travel; then travel_now=1; fi
+  read -r want reason <<< "$(evaluate_policy "$src" "$pct" "$therm_active" "$paused" "$travel_now")"
   if ((want)); then
     decision="KEEP_AWAKE"
   else
     case "$reason" in
-      paused) decision="PAUSED" ;;
+      paused|travel) decision="PAUSED" ;;
       thermal_protection) decision="THERMAL_THROTTLE" ;;
       low_battery)
         if ((ENABLE_ACTIVE_SLEEP)) && [[ "$lid" == Yes ]]; then decision="LOW_BATTERY_SLEEP"
@@ -637,6 +697,24 @@ external_assertions(){
 
 doctor_cmd(){
   local json=0 fail=0 overall="healthy"
+  if [[ "${1:-}" == "--export" ]]; then
+    echo "=== LidFox Diagnostic Export ==="
+    echo "Version: $version"
+    echo "macOS: $(sw_vers -productVersion 2>/dev/null || echo unknown) ($(uname -m))"
+    echo "--- doctor ---"
+    doctor_cmd || :
+    echo "--- status --json ---"
+    status --json || :
+    echo "--- pmset -g custom ---"
+    pmset -g custom 2>/dev/null || :
+    echo "--- lidfox.log (tail 30) ---"
+    tail -n 30 "$log" 2>/dev/null || :
+    echo "--- lidfox-watchdog.log (tail 20) ---"
+    tail -n 20 /var/log/lidfox-watchdog.log 2>/dev/null || :
+    echo "--- lidfox-battery.log (tail 15) ---"
+    tail -n 15 "$battery_log" 2>/dev/null || :
+    return 0
+  fi
   [[ "${1:-}" == "--json" ]] && json=1
   local cfg_status=ok therm_status=ok daemon_status=ok watchdog_status=ok conflict_status=ok assert_status=ok
   local cfg_path="${LIDFOX_TEST_CONFIG:-$config_file}"
@@ -693,7 +771,8 @@ main(){
      [[ -x "$mcp_bin" ]] || mcp_bin="$script_dir/../build/lidfox-mcp"
      exec "$mcp_bin" ;;
    menu)
-     local menu_app="$base/LidFox.app"
+     local menu_app="/Applications/LidFox.app"
+     [[ -d "$menu_app" ]] || menu_app="$base/LidFox.app"
      [[ -d "$menu_app" ]] || menu_app="$script_dir/../build/LidFox.app"
      open "$menu_app"
      return ;;
@@ -712,16 +791,20 @@ main(){
  [[ $EUID == 0 ]] || { echo '请使用 sudo'; return 1; }
  case "$1" in
    pause) touch "$base/paused" && setflag 0 && record INFO 'pause requested' ;;
-   resume) rm -f "$base/paused" && record INFO 'resume requested' ;;
+   resume) rm -f "$base/paused" "$base/travel" && record INFO 'resume requested' ;;
+   travel) touch "$base/travel" && setflag 0 && record INFO 'travel mode requested (will resume on next lid open)' ;;
    uninstall)
+     pkill -x LidFox >/dev/null 2>&1 || :
      if launchctl print system/org.lidfox.watchdog >/dev/null 2>&1; then launchctl bootout system/org.lidfox.watchdog || return 1; fi
      if launchctl print system/$label >/dev/null 2>&1; then launchctl bootout system/$label || return 1; fi
      restore_profile || return 1
      original=$(cat "$base/original") || return 1
      [[ "$original" == 0 || "$original" == 1 ]] && setflag "$original" || return 1
-     rm -rf "$base/LidFox.app"
-     rm -f "$base/watchdog.heartbeat" "$base/watchdog.heartbeat.new" "$base/original" "$base/deep.original.new" "$plist" /Library/LaunchDaemons/org.lidfox.watchdog.plist "$base/paused" "$base/config.conf" "$base/thermal-check" "$base/lidfox-core" "$base/lidfox-ctl" "$base/lidfox-sched" "$base/lidfox-power" "$base/lidfox-mcp" "$base/lidfox-menu" "$base/.DS_Store" "$heartbeat" "$heartbeat.new" "$base/lidfox" "$base/lidfox-watchdog" || return 1
-     rmdir "$base" ;;
+     rm -rf "$base/LidFox.app" /Applications/LidFox.app
+     if [[ -L /usr/local/bin/lidfox && "$(readlink /usr/local/bin/lidfox)" == "$base/lidfox" ]]; then rm -f /usr/local/bin/lidfox; fi
+     rm -f "$base/watchdog.heartbeat" "$base/watchdog.heartbeat.new" "$base/original" "$base/deep.original.new" "$plist" /Library/LaunchDaemons/org.lidfox.watchdog.plist "$base/paused" "$base/travel" "$base/config.conf" "$base/config.default.conf" "$base/thermal-check" "$base/lidfox-core" "$base/lidfox-ctl" "$base/lidfox-sched" "$base/lidfox-power" "$base/lidfox-mcp" "$base/lidfox-menu" "$base/.DS_Store" "$heartbeat" "$heartbeat.new" "$base/lidfox" "$base/lidfox-watchdog" || return 1
+     rmdir "$base"
+     pkgutil --forget org.lidfox.pkg >/dev/null 2>&1 || : ;;
    run)
      running=1
      init_state

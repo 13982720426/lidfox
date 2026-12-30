@@ -1,6 +1,7 @@
 import SwiftUI
 import AppKit
 import IOKit
+import ServiceManagement
 
 struct LidFoxExplainSnapshot: Decodable {
     let decision: String
@@ -49,6 +50,7 @@ struct LidFoxStatusSnapshot: Decodable {
 struct EditableConfig: Codable, Equatable {
     var sleepThreshold: Int = 20
     var deepSaveThreshold: Int = 20
+    var batteryHysteresis: Int = 2
     var displayMode: String = "always-on"
     var enableDeepSave: Bool = true
     var enableActiveSleep: Bool = true
@@ -89,44 +91,36 @@ enum FoxMenuIcon {
     static func image(awake: Bool, paused: Bool, deepSave: Bool) -> NSImage {
         let size = NSSize(width: 20, height: 18)
         let img = NSImage(size: size, flipped: false) { _ in
-            NSColor.labelColor.setStroke()
-            NSColor.labelColor.setFill()
+            let alpha: CGFloat = (paused || !awake) ? 0.45 : 1.0
+            let color = NSColor.labelColor.withAlphaComponent(alpha)
+            color.setStroke()
+            color.setFill()
 
-            // 整体圆角方框 + 居中狐狸剪影（无底部底座线）
-            let lidRect = NSRect(x: 2.0, y: 2.5, width: 16.0, height: 13.0)
-            let lid = NSBezierPath(roundedRect: lidRect, xRadius: 2.4, yRadius: 2.4)
-            lid.lineWidth = 1.4
-            lid.stroke()
+            // Minimalist twin fox-ear chevrons above a closed lid bar (matching AppIcon)
+            let leftEar = NSBezierPath()
+            leftEar.lineWidth = 2.0
+            leftEar.lineCapStyle = .round
+            leftEar.lineJoinStyle = .round
+            leftEar.move(to: NSPoint(x: 3.4, y: 7.4))
+            leftEar.line(to: NSPoint(x: 5.5, y: 14.0))
+            leftEar.line(to: NSPoint(x: 8.2, y: 10.2))
+            leftEar.stroke()
 
-            let fox = NSBezierPath()
-            fox.lineJoinStyle = .round
-            fox.lineCapStyle = .round
-            fox.move(to: NSPoint(x: 10.0, y: 4.9))   // 下巴尖
-            fox.line(to: NSPoint(x: 6.1, y: 8.4))    // 左脸颊
-            fox.line(to: NSPoint(x: 5.9, y: 12.8))   // 左耳尖
-            fox.line(to: NSPoint(x: 8.3, y: 11.0))   // 左耳内侧
-            fox.line(to: NSPoint(x: 11.7, y: 11.0))  // 右耳内侧
-            fox.line(to: NSPoint(x: 14.1, y: 12.8))  // 右耳尖
-            fox.line(to: NSPoint(x: 13.9, y: 8.4))   // 右脸颊
-            fox.close()
+            let rightEar = NSBezierPath()
+            rightEar.lineWidth = 2.0
+            rightEar.lineCapStyle = .round
+            rightEar.lineJoinStyle = .round
+            rightEar.move(to: NSPoint(x: 11.8, y: 10.2))
+            rightEar.line(to: NSPoint(x: 14.5, y: 14.0))
+            rightEar.line(to: NSPoint(x: 16.6, y: 7.4))
+            rightEar.stroke()
 
-            if paused || !awake {
-                fox.lineWidth = 1.15
-                fox.stroke()
-                let sleepEyes = NSBezierPath()
-                sleepEyes.lineWidth = 1.05
-                sleepEyes.lineCapStyle = .round
-                sleepEyes.move(to: NSPoint(x: 7.7, y: 8.8))
-                sleepEyes.line(to: NSPoint(x: 9.0, y: 8.8))
-                sleepEyes.move(to: NSPoint(x: 11.0, y: 8.8))
-                sleepEyes.line(to: NSPoint(x: 12.3, y: 8.8))
-                sleepEyes.stroke()
-            } else {
-                fox.fill()
-                if deepSave {
-                    let dot = NSBezierPath(ovalIn: NSRect(x: 15.1, y: 12.4, width: 1.8, height: 1.8))
-                    dot.fill()
-                }
+            let lidBar = NSBezierPath(roundedRect: NSRect(x: 3.4, y: 3.4, width: 13.2, height: 2.1), xRadius: 1.05, yRadius: 1.05)
+            lidBar.fill()
+
+            if awake && !paused && deepSave {
+                let dot = NSBezierPath(ovalIn: NSRect(x: 16.4, y: 13.4, width: 2.0, height: 2.0))
+                dot.fill()
             }
             return true
         }
@@ -152,6 +146,8 @@ final class LidFoxViewModel: ObservableObject {
     @Published var lockOnLidClose: Bool = (UserDefaults.standard.object(forKey: "lidfox_lock_on_lid_close") as? Bool) ?? true {
         didSet { UserDefaults.standard.set(lockOnLidClose, forKey: "lidfox_lock_on_lid_close") }
     }
+    @Published var launchAtLogin: Bool = (SMAppService.mainApp.status == .enabled || SMAppService.mainApp.status == .requiresApproval)
+    @Published var launchAtLoginRequiresApproval: Bool = (SMAppService.mainApp.status == .requiresApproval)
 
     private var timer: Timer?
     private var isRefreshing = false
@@ -164,6 +160,19 @@ final class LidFoxViewModel: ObservableObject {
 
     init() {
         loadSavedProfiles()
+        if UserDefaults.standard.object(forKey: "lidfox_launch_at_login_pref") == nil {
+            if SMAppService.mainApp.status != .enabled {
+                do {
+                    try SMAppService.mainApp.register()
+                    UserDefaults.standard.set(true, forKey: "lidfox_launch_at_login_pref")
+                } catch {
+                    // Leave preference unset if initial registration failed so it can retry.
+                }
+            } else {
+                UserDefaults.standard.set(true, forKey: "lidfox_launch_at_login_pref")
+            }
+            syncLaunchAtLoginStatus()
+        }
         let monitor = LidMonitor(
             onInitialState: { [weak self] closed in
                 self?.lidStateMachine.initialize(closed: closed)
@@ -364,6 +373,7 @@ final class LidFoxViewModel: ObservableObject {
                 case .failure:
                     self.doctor = nil
                 }
+                self.syncLaunchAtLoginStatus()
                 if let cfg = parsedCfg {
                     let unchangedBefore = (self.draft == self.savedConfig)
                     self.savedConfig = cfg
@@ -402,6 +412,12 @@ final class LidFoxViewModel: ObservableObject {
             draft.sleepThreshold = 10
             draft.enableDeepSave = true
             draft.enableActiveSleep = false
+        case "endurance":
+            draft.displayMode = "lid-off"
+            draft.deepSaveThreshold = 100
+            draft.sleepThreshold = 100
+            draft.enableDeepSave = true
+            draft.enableActiveSleep = true
         default:
             break
         }
@@ -423,6 +439,7 @@ final class LidFoxViewModel: ObservableObject {
         let updates: [(String, String)] = [
             ("LOW_BATTERY_THRESHOLD", "\(cfg.sleepThreshold)"),
             ("DEEP_SAVE_THRESHOLD", "\(cfg.deepSaveThreshold)"),
+            ("BATTERY_HYSTERESIS", "\(cfg.batteryHysteresis)"),
             ("DISPLAY_MODE", cfg.displayMode),
             ("ENABLE_DEEP_SAVE", cfg.enableDeepSave ? "1" : "0"),
             ("ENABLE_ACTIVE_SLEEP", cfg.enableActiveSleep ? "1" : "0"),
@@ -454,6 +471,86 @@ final class LidFoxViewModel: ObservableObject {
     func togglePause(currentlyPaused: Bool) {
         let sub = currentlyPaused ? "resume" : "pause"
         runAdminShell("\(cliPath) \(sub)", label: currentlyPaused ? "已恢复守护" : "已暂停守护")
+    }
+
+    private var isChineseLang: Bool {
+        (UserDefaults.standard.string(forKey: "lidfox_lang") ?? (Locale.preferredLanguages.first?.hasPrefix("zh") == true ? "zh" : "en")) == "zh"
+    }
+
+    private func msg(_ zhText: String, _ enText: String) -> String {
+        isChineseLang ? zhText : enText
+    }
+
+    private func syncLaunchAtLoginStatus() {
+        let status = SMAppService.mainApp.status
+        launchAtLogin = (status == .enabled || status == .requiresApproval)
+        launchAtLoginRequiresApproval = (status == .requiresApproval)
+    }
+
+    func activateTravelMode() {
+        runAdminShell("\(cliPath) travel", label: msg("已进入携带模式，下次开盖自动恢复", "Travel mode enabled; resumes on next lid open"))
+    }
+
+    func setLaunchAtLogin(_ enabled: Bool) {
+        UserDefaults.standard.set(enabled, forKey: "lidfox_launch_at_login_pref")
+        do {
+            if enabled {
+                try SMAppService.mainApp.register()
+            } else {
+                try SMAppService.mainApp.unregister()
+            }
+        } catch {
+            setActionMessage(msg("登录自启设置失败：\(error.localizedDescription)", "Launch at Login failed: \(error.localizedDescription)"))
+        }
+        syncLaunchAtLoginStatus()
+        if launchAtLoginRequiresApproval {
+            setActionMessage(msg("请在「系统设置 → 登录项」中允许 LidFox 自启", "Allow LidFox in System Settings → Login Items"))
+        }
+    }
+
+    func openLoginItemsSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.LoginItems-Settings.extension") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    func exportDiagnostics() {
+        let exe = cliPath
+        isBusy = true
+        Task.detached(priority: .userInitiated) {
+            let (code, stdout, stderr) = Self.runProcessWithOutput(executable: exe, arguments: ["doctor", "--export"])
+            await MainActor.run {
+                self.isBusy = false
+                guard code == 0 && !stdout.isEmpty else {
+                    let detail = stderr.isEmpty ? "exit \(code)" : stderr
+                    self.setActionMessage(self.msg("导出失败：\(detail)", "Export failed: \(detail)"))
+                    return
+                }
+                NSApp.activate(ignoringOtherApps: true)
+                let panel = NSSavePanel()
+                panel.nameFieldStringValue = "lidfox-diagnostic.txt"
+                panel.canCreateDirectories = true
+                if panel.runModal() == .OK, let url = panel.url {
+                    do {
+                        try stdout.write(to: url, atomically: true, encoding: .utf8)
+                        self.setActionMessage(self.msg("诊断报告已保存至 \(url.lastPathComponent)", "Saved diagnostics to \(url.lastPathComponent)"))
+                    } catch {
+                        self.setActionMessage(self.msg("保存失败：\(error.localizedDescription)", "Save failed: \(error.localizedDescription)"))
+                    }
+                }
+            }
+        }
+    }
+
+    func uninstallLidFox() {
+        try? SMAppService.mainApp.unregister()
+        UserDefaults.standard.removeObject(forKey: "lidfox_launch_at_login_pref")
+        syncLaunchAtLoginStatus()
+        runAdminShell("\(cliPath) uninstall", label: msg("LidFox 已卸载并恢复原始电源设置", "LidFox uninstalled and power settings restored")) {
+            self.snapshot = nil
+            self.statusReport = nil
+            self.doctor = nil
+        }
     }
 
     func setDisplayModeQuick(_ mode: String) {
@@ -544,6 +641,7 @@ final class LidFoxViewModel: ObservableObject {
             switch k {
             case "LOW_BATTERY_THRESHOLD": if let n = Int(v) { cfg.sleepThreshold = n }
             case "DEEP_SAVE_THRESHOLD": if let n = Int(v) { cfg.deepSaveThreshold = n }
+            case "BATTERY_HYSTERESIS": if let n = Int(v) { cfg.batteryHysteresis = n }
             case "DISPLAY_MODE": cfg.displayMode = v
             case "ENABLE_DEEP_SAVE": cfg.enableDeepSave = (v == "1")
             case "ENABLE_ACTIVE_SLEEP": cfg.enableActiveSleep = (v == "1")
@@ -557,7 +655,7 @@ final class LidFoxViewModel: ObservableObject {
         return cfg
     }
 
-    nonisolated private static func runProcess(executable: String, arguments: [String]) -> (Int32, String) {
+    nonisolated private static func runProcessWithOutput(executable: String, arguments: [String]) -> (Int32, String, String) {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: executable)
         proc.arguments = arguments
@@ -567,12 +665,20 @@ final class LidFoxViewModel: ObservableObject {
         proc.standardError = errPipe
         do {
             try proc.run()
+            let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+            let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
             proc.waitUntilExit()
-            let errText = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-            return (proc.terminationStatus, errText.trimmingCharacters(in: .whitespacesAndNewlines))
+            let outText = String(data: outData, encoding: .utf8) ?? ""
+            let errText = String(data: errData, encoding: .utf8) ?? ""
+            return (proc.terminationStatus, outText, errText.trimmingCharacters(in: .whitespacesAndNewlines))
         } catch {
-            return (1, error.localizedDescription)
+            return (1, "", error.localizedDescription)
         }
+    }
+
+    nonisolated private static func runProcess(executable: String, arguments: [String]) -> (Int32, String) {
+        let (code, _, errText) = runProcessWithOutput(executable: executable, arguments: arguments)
+        return (code, errText)
     }
 
     nonisolated private static func fetchJSON<T: Decodable>(executable: String, arguments: [String], as type: T.Type) -> Result<T, Error> {
@@ -632,6 +738,7 @@ struct PopoverContentView: View {
     @State private var renamingProfile: SavedProfile?
     @State private var renameText = ""
     @State private var showAdvancedSettings = false
+    @State private var showUninstallConfirm = false
     @AppStorage("lidfox_lang") private var lang: String = (Locale.preferredLanguages.first?.hasPrefix("zh") == true ? "zh" : "en")
 
     private var zh: Bool { lang == "zh" }
@@ -688,7 +795,7 @@ struct PopoverContentView: View {
             Divider()
 
             HStack {
-                Text("v1.4.1")
+                Text("v1.5.0")
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
                 Spacer()
@@ -823,29 +930,37 @@ struct PopoverContentView: View {
                 }
             }
 
-            HStack(spacing: 6) {
-                Button(vm.livePaused ? t("恢复守护", "Resume") : t("暂停守护", "Pause")) {
+            HStack(spacing: 5) {
+                Button(vm.livePaused ? t("恢复", "Resume") : t("暂停", "Pause")) {
                     vm.togglePause(currentlyPaused: vm.livePaused)
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
                 .disabled(vm.isBusy)
 
-                Button(t("立即熄屏", "Display Off")) {
+                Button(t("携带", "Travel")) {
+                    vm.activateTravelMode()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(vm.isBusy)
+                .help(t("立即释放防休眠方便放包携带，下次开盖自动恢复保活", "Release keep-awake for travel; automatically resumes when lid opens"))
+
+                Button(t("熄屏", "Off")) {
                     vm.runUserDisplayAction("off", label: t("熄屏", "Display Off"))
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
                 .disabled(vm.isBusy)
 
-                Button(t("唤醒屏幕", "Wake")) {
+                Button(t("唤醒", "Wake")) {
                     vm.runUserDisplayAction("wake", label: t("唤醒屏幕", "Wake Display"))
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
                 .disabled(vm.isBusy)
 
-                Button(t("立即锁屏", "Lock")) {
+                Button(t("锁屏", "Lock")) {
                     vm.lockScreenNow(manual: true)
                 }
                 .buttonStyle(.bordered)
@@ -869,11 +984,15 @@ struct PopoverContentView: View {
                 Text(t("预设:", "Presets:"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                Button(t("日常", "Daily")) { vm.applyPreset("daily") }.controlSize(.mini).buttonStyle(.bordered)
-                Button(t("远程", "Remote")) { vm.applyPreset("remote") }.controlSize(.mini).buttonStyle(.bordered)
-                Button(t("省电", "Saver")) { vm.applyPreset("saver") }.controlSize(.mini).buttonStyle(.bordered)
-                Button(t("服务器", "Server")) { vm.applyPreset("server") }.controlSize(.mini).buttonStyle(.bordered)
-                Spacer(minLength: 2)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 4) {
+                        Button(t("日常", "Daily")) { vm.applyPreset("daily") }.controlSize(.mini).buttonStyle(.bordered)
+                        Button(t("远程", "Remote")) { vm.applyPreset("remote") }.controlSize(.mini).buttonStyle(.bordered)
+                        Button(t("省电", "Saver")) { vm.applyPreset("saver") }.controlSize(.mini).buttonStyle(.bordered)
+                        Button(t("长续航", "Battery")) { vm.applyPreset("endurance") }.controlSize(.mini).buttonStyle(.bordered)
+                        Button(t("服务器", "Server")) { vm.applyPreset("server") }.controlSize(.mini).buttonStyle(.bordered)
+                    }
+                }
                 Menu {
                     if vm.savedProfiles.isEmpty {
                         Text(t("暂无自定义方案", "No saved profiles"))
@@ -991,6 +1110,20 @@ struct PopoverContentView: View {
                 }
 
                 HStack {
+                    Toggle(t("登录时启动 LidFox", "Launch at Login"), isOn: Binding(
+                        get: { vm.launchAtLogin },
+                        set: { vm.setLaunchAtLogin($0) }
+                    ))
+                    .font(.caption)
+                    SettingHelpButton(text: t("开机登录后自动运行菜单栏应用，确保合盖自动锁屏等桌面功能随时可用。", "Starts LidFox menu bar automatically at login so lid-close screen lock stays active."))
+                    if vm.launchAtLoginRequiresApproval {
+                        Button(t("去允许", "Allow")) { vm.openLoginItemsSettings() }
+                            .buttonStyle(.link)
+                            .font(.caption2)
+                    }
+                }
+
+                HStack {
                     Toggle(t("合盖时自动锁屏", "Lock Screen on Lid Close"), isOn: $vm.lockOnLidClose)
                         .font(.caption)
                     SettingHelpButton(text: t("合盖时自动锁屏（需保持 LidFox 菜单栏运行，立即生效）。接了外接显示器且开启「常亮」时，可防止别人看到桌面内容。", "Automatically locks the screen on lid close (requires LidFox menu bar running; takes effect immediately). Prevents external display privacy leaks."))
@@ -1039,11 +1172,48 @@ struct PopoverContentView: View {
                             value: $vm.draft.checkInterval, range: 1...60, step: 1
                         )
                         numericSettingRow(
+                            "hysteresis",
+                            title: t("电量回差 (%)", "Battery Hysteresis (%)"),
+                            help: t("进入低电量/节能严格按设定阈值；电量回升时需高出阈值此百分比才退出保护，防止边缘反复切换（默认 2%）。", "Enters protection at threshold, exits only after rising above threshold + this value (default 2%)."),
+                            value: $vm.draft.batteryHysteresis, range: 0...10, step: 1
+                        )
+                        numericSettingRow(
                             "grace",
                             title: t("休眠宽限期 (秒)", "Sleep Grace (s)"),
                             help: t("刚跌破休眠电量时先等几秒再确认一次，防止电量读数瞬时抖动导致误休眠。默认 10 秒，一般不用改。", "Seconds to wait and re-check before sleeping after hitting low battery, avoiding false triggers. Default 10s."),
                             value: $vm.draft.sleepGraceSeconds, range: 0...600, step: 5
                         )
+
+                        HStack(spacing: 8) {
+                            Button(t("导出诊断报告", "Export Diagnostics")) {
+                                vm.exportDiagnostics()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                            .disabled(vm.isBusy)
+
+                            Spacer()
+
+                            Button(t("卸载 LidFox", "Uninstall"), role: .destructive) {
+                                showUninstallConfirm = true
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                            .disabled(vm.isBusy)
+                            .confirmationDialog(
+                                t("确认卸载 LidFox？", "Uninstall LidFox?"),
+                                isPresented: $showUninstallConfirm,
+                                titleVisibility: .visible
+                            ) {
+                                Button(t("确认卸载", "Uninstall"), role: .destructive) {
+                                    vm.uninstallLidFox()
+                                }
+                                Button(t("取消", "Cancel"), role: .cancel) {}
+                            } message: {
+                                Text(t("将移除系统守护进程、应用程序并恢复原始电源设置。", "Removes background daemons, the app, and restores original power settings."))
+                            }
+                        }
+                        .padding(.top, 2)
                     }
                     .padding(.top, 2)
                 }

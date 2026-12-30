@@ -29,7 +29,7 @@ out=$(LIDFOX_BIN="$PWD/src/lidfox" LIDFOX_TEST_CONFIG="$tmp/config.conf" LIDFOX_
 RPC
 )
 
-echo "$out" | sed -n '1p' | grep -q '"serverInfo":{"name":"lidfox-mcp","version":"1.4.1"}'
+echo "$out" | sed -n '1p' | grep -q '"serverInfo":{"name":"lidfox-mcp","version":"1.5.0"}'
 echo "$out" | sed -n '2p' | grep -q '"lidfox_explain"'
 echo "$out" | sed -n '3p' | grep -q 'KEEP_AWAKE'
 echo "$out" | sed -n '4p' | grep -q '9.5%'

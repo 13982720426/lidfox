@@ -7,10 +7,10 @@ LidFox keeps a MacBook running with the lid closed for unattended remote access.
 
 [简体中文](README.zh-CN.md) · [Quick start](#quick-start) · [Compatibility](COMPATIBILITY.md) · [Default configuration](config/config.conf) · [Security and recovery](SECURITY.md)
 
-> **v1.4.1 · CLI Daemon + Menu Bar UI Preview + Read-Only MCP Preview.** LidFox runs as root and changes system-wide sleep settings. Keep the Mac ventilated. Pause LidFox and verify that the Mac can sleep before packing it away. Sleep disconnects remote sessions, and plugging in power may not wake the Mac.
+> **v1.5.0 · Desktop App + PKG Installer + CLI Daemon + Read-Only MCP Preview.** LidFox runs as root and changes system-wide sleep settings. Keep the Mac ventilated. Pause LidFox (or use **Travel Mode**) and verify that the Mac can sleep before packing it away. Sleep disconnects remote sessions, and plugging in power may not wake the Mac.
 >
-> - **Shipped**: Clamshell keep-awake, two-stage Deep Save + active sleep, thermal protection, independent Watchdog, `DISPLAY_MODE` (`always-on` / `system` / `lid-off`), and structured CLI (`status --json`, `explain`, `doctor`).
-> - **Preview**: Bilingual SwiftUI menu bar app (`lidfox menu` / `LidFox.app`) and read-only stdio MCP server (`lidfox mcp`).
+> - **Shipped**: Clamshell keep-awake, two-stage Deep Save + active sleep with 2% one-way battery hysteresis (`BATTERY_HYSTERESIS=2`), thermal protection, independent Watchdog, `DISPLAY_MODE` (`always-on` / `system` / `lid-off`), Travel Mode (`lidfox travel`), `/Applications/LidFox.app` with Launch at Login (`SMAppService.mainApp`) and lid-close lock (`⌘L`), global `/usr/local/bin/lidfox`, and `.pkg` installer.
+> - **Preview**: Read-only stdio MCP server (`lidfox mcp`).
 > - **Foundational Swift Modules**: `LidFoxCore`, `LidFoxControl`, `LidFoxScheduler`, and `LidFoxPower` (unit-tested ahead of native daemon migration).
 
 ## Default policy
@@ -42,14 +42,21 @@ echo "Now drawing from 'Battery Power'
 
 These commands do not register services or change power settings. With the defaults, the last command prints `0 low_battery`: LidFox would release sleep prevention. It does not put your Mac to sleep. See [compatibility and test coverage](COMPATIBILITY.md) for what has been tried on an M4 MacBook Air and what remains unverified.
 
-### 2. Install and check while at the Mac
+### 2. Install (PKG or Source)
+
+**Option A — `.pkg` Installer (Recommended for most users):**
+
+Download `LidFox-<version>-arm64.pkg` (and verify with `.sha256`) from [GitHub Releases](https://github.com/13982720426/lidfox/releases). The installer places `/Applications/LidFox.app`, `/usr/local/bin/lidfox`, `/Library/PrivilegedHelperTools/org.lidfox.daemon`, and `/Library/LaunchDaemons`, preserves existing `config.conf`, and starts both services.
+
+> **Note:** The `.pkg` is currently unsigned/unnotarized. On first open, macOS Gatekeeper may ask you to allow it in **System Settings → Privacy & Security → Open Anyway**.
+
+**Option B — Build and install from source:**
 
 Review the source and use a trusted checkout. Stop other sleep managers first. The installer refuses to proceed if it finds a LidGuard system service file. **Installation starts both services immediately and at boot.** Upgrades preserve the installed configuration. Keep the backup path printed by the installer.
 
 ```sh
-sudo ./scripts/install.sh
-fox=/Library/PrivilegedHelperTools/org.lidfox.daemon/lidfox
-"$fox" status
+sudo ./scripts/install.sh            # Full App + CLI (or pass --cli-only)
+lidfox status                        # Global symlink at /usr/local/bin/lidfox
 ```
 
 Look for `Daemon=RUNNING`, `Watchdog=RUNNING` and `config=ok`. These show service health, not remote connectivity. Test a closed-lid connection, pause and resume locally before relying on unattended access.
@@ -60,10 +67,10 @@ The commands below reuse `fox` from the previous step. Set it again if you open 
 
 | Task | How |
 | --- | --- |
-| Pause | Run `sudo "$fox" pause`. After a check cycle, use `"$fox" status` to verify `Pause requested` and `SleepDisabled=0`. |
-| Resume | Run `sudo "$fox" resume`. The next cycle reevaluates power, battery and thermal pressure. |
-| Change thresholds | As administrator, edit `config.conf` beside the installed executable. Run `"$fox" validate` and check `"$fox" status` to see what was loaded. |
-| Display & diagnostics (`v1.4+`) | Run `"$fox" status --json`, `"$fox" explain`, `"$fox" doctor`, `"$fox" display mode`, `"$fox" display off`, `"$fox" display wake`, `"$fox" menu` (SwiftUI menu bar preview), or `"$fox" mcp` (read-only stdio MCP preview). Set `DISPLAY_MODE` in `config.conf`: `always-on` keeps displays awake (recommended for headless remote desktop); `system` lets macOS sleep displays; `lid-off` keeps displays awake while open and releases the display assertion on lid close (releasing does not force the display off immediately). |
+| Pause / Travel | Run `sudo lidfox pause` (manual resume) or `sudo lidfox travel` (releases keep-awake immediately and auto-resumes on next lid open). |
+| Resume | Run `sudo lidfox resume`. The next cycle reevaluates power, battery and thermal pressure. |
+| Change thresholds | Use the menu bar **Settings** tab (presets: Daily, Remote, Saver, Battery, Server) or edit `config.conf` as administrator and run `lidfox validate`. |
+| Display & diagnostics (`v1.4+`) | Run `lidfox status --json`, `lidfox explain`, `lidfox doctor`, `lidfox doctor --export`, `lidfox display mode`, `lidfox display off`, `lidfox display wake`, `lidfox menu`, or `lidfox mcp` (read-only stdio MCP preview). Set `DISPLAY_MODE` in `config.conf`: `always-on` keeps displays awake (recommended for headless remote desktop); `system` lets macOS sleep displays; `lid-off` keeps displays awake while open and releases the display assertion on lid close. |
 
 Configuration reloads automatically. `validate` checks the format and values; it does not apply changes. If `status` shows `config=invalid`, check for duplicate keys, unknown fields and out-of-range values.
 
@@ -78,7 +85,7 @@ DEEP_SAVE_THRESHOLD=40
 LOW_BATTERY_THRESHOLD=20
 ```
 
-At **40%**, LidFox turns on Low Power Mode and turns off Power Nap while keeping the Mac awake unless another protection applies. At **20%**, it releases sleep prevention and rechecks before requesting sleep. Setting the saving threshold to 10 and the sleep threshold to 20 still starts saving at 20%. The daemon currently uses direct threshold comparisons without battery hysteresis.
+At **40%**, LidFox turns on Low Power Mode and turns off Power Nap while keeping the Mac awake unless another protection applies. At **20%**, it releases sleep prevention and rechecks before requesting sleep. Setting the saving threshold to 10 and the sleep threshold to 20 still starts saving at 20%. With the default `BATTERY_HYSTERESIS=2`, entering protection is strict at the threshold while exiting requires rising above `min(100, threshold + 2%)` (cleared immediately on AC power).
 
 `ENABLE_ACTIVE_SLEEP=0` disables explicit sleep requests only. Low battery still releases sleep prevention. `ENABLE_DEEP_SAVE=0` disables battery profile changes only. Manual changes to `lowpowermode` or `powernap` during Deep Save may be overwritten by policy checks or restoration.
 

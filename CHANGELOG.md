@@ -4,6 +4,17 @@ All notable changes to LidFox are documented in this file.
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-30
+
+### Added
+- **PKG Installer & Standard Paths (`scripts/build-pkg.sh`, `scripts/pkg/postinstall`, `.github/workflows/release.yml`)**: Builds non-relocatable `LidFox-<version>-<arch>.pkg` + `.sha256` installing `/Applications/LidFox.app`, `/Library/PrivilegedHelperTools/org.lidfox.daemon`, `/Library/LaunchDaemons`, and global `/usr/local/bin/lidfox` symlink while preserving `config.conf` on upgrade. Supports `scripts/install.sh --cli-only`.
+- **Launch at Login (`SMAppService.mainApp`)**: Default-enabled **Launch at Login** toggle in Settings with `.requiresApproval` System Settings shortcut.
+- **Minimalist App & Menu Bar Iconography (`config/AppIcon.icns`, `FoxMenuIcon`)**: Custom macOS squircle icon and matching template menu bar icon (fox ears over closed lid bar).
+- **2% One-Way Battery Hysteresis (`BATTERY_HYSTERESIS=2`)**: Integrated into the Bash daemon (`src/lidfox`), `config/config.conf`, `LidFoxApp.swift` Advanced Settings, and `tests/policy.sh`.
+- **Travel Mode & Battery Preset**: `sudo lidfox travel` and menu bar **Travel** button (auto-resumes on lid open), plus **Battery / 长续航** preset (`lid-off`, `100%` / `100%` on battery, keeps awake on AC).
+- **Diagnostics Export & Uninstall Entry**: `lidfox doctor --export` plus **Export Diagnostics** and **Uninstall** actions in menu bar Advanced Settings.
+- **macOS 13.0 Unified Target**: `Makefile` compiles all Swift binaries with `-target $(ARCH)-apple-macos13.0` matching `LSMinimumSystemVersion=13.0`.
+
 ## [1.4.1] - 2026-12-30
 
 ### Added

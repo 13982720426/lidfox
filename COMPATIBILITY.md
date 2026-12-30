@@ -14,6 +14,7 @@
 | `dc42128` · 2026-12-29 | macOS 15.4 · arm64 | `make test` 通过 / passed | Swift 构建目标、语法、两个 plist、配置及四组模拟测试；未安装服务或触发休眠 / build targets, syntax, both plists, config and four simulated suites; no service installation or real sleep |
 | `v1.4.0` RC (`c2d0068`) · 2026-12-29 | macOS 15.4 · arm64 | `make test` 通过 / passed | 干净构建、10 组自动化测试、513 项双引擎对照及应用签名完整性检查；未执行全新安装和真实休眠 / clean build, 10 suites, 513-case parity and ad-hoc app signature integrity; no clean install or real sleep |
 | `v1.4.0` 首次发布 / initial release (`d85b60c`) · 2026-12-29 | macOS 15.4 · arm64 | `make test` 通过 / passed | 正式标签独立构建、10 组自动化测试、513 项双引擎对照及应用临时签名完整性检查；未执行真实安装和休眠 / release tag build, 10 suites, 513-case parity and ad-hoc app signature integrity; no real install or sleep |
+| `v1.5.0` (`4abab20`) · 2026-12-30 | macOS 15.4 · arm64 | `make test` & `build-pkg.sh` 通过 / passed | macOS 13.0 目标编译、10 组自动化测试（95 项策略含 2% 回差与携带模式、6 场景锁屏状态机、8 项整数校验、513 项对照）及 `.pkg` 打包；未执行真实低版本系统测试 / macOS 13.0 target build, 10 suites, and `.pkg` packaging; no real macOS 13/14 hardware test |
 
 The M4 entry summarizes the project’s earlier report. It does not establish a clean-install baseline, the OS version, or particular display and remote-client combinations. Subsequent rows are independent automated test runs.
 

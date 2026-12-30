@@ -18,6 +18,7 @@ enum ProfileManager {
         "daily": ProfilePreset(name: "daily", displayMode: "always-on", deepSaveThreshold: 20, lowBatteryThreshold: 20),
         "remote": ProfilePreset(name: "remote", displayMode: "always-on", deepSaveThreshold: 35, lowBatteryThreshold: 20),
         "saver": ProfilePreset(name: "saver", displayMode: "system", deepSaveThreshold: 50, lowBatteryThreshold: 25),
+        "endurance": ProfilePreset(name: "endurance", displayMode: "lid-off", deepSaveThreshold: 100, lowBatteryThreshold: 100),
         "server": ProfilePreset(name: "server", displayMode: "always-on", deepSaveThreshold: 15, lowBatteryThreshold: 10)
     ]
 

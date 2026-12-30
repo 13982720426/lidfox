@@ -172,6 +172,11 @@ set -e
 out_stopped=$(LIDFOX_TEST_CONFIG="$config_file" LIDFOX_TEST_LID="Yes" LIDFOX_TEST_POWER="$p35" LIDFOX_TEST_THERMAL=0 LIDFOX_TEST_PAUSED=0 explain_cmd --json)
 [[ "$out_stopped" == *'"deepSaveActual":false'* ]]
 
+# 5b. doctor --export produces sanitized diagnostic output
+out_export=$(LIDFOX_TEST_CONFIG="$config_file" doctor_cmd --export)
+[[ "$out_export" == *"=== LidFox Diagnostic Export ==="* ]]
+[[ "$out_export" == *"--- status --json ---"* ]]
+
 # 6. Structured JSON assertions for stopped status and configured vs effective thresholds
 cat > "$config_file" <<'CFG_THRESH'
 LOW_BATTERY_THRESHOLD=25

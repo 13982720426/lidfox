@@ -7,10 +7,10 @@ LidFox 让 MacBook 合盖后继续运行，方便长期远程访问。使用电�
 
 [English](README.md) · [快速开始](#快速开始) · [兼容性与验证](COMPATIBILITY.md) · [默认配置](config/config.conf) · [安全与恢复](SECURITY.md)
 
-> **v1.4.1 · CLI 守护 + 菜单栏界面预览 + 只读 MCP 预览。** 守护进程以 root 身份运行，会修改全局休眠设置。请保持通风，放进背包前先暂停并确认电脑能睡眠。休眠会中断远程连接，插电不一定能唤醒电脑。
+> **v1.5.0 · 完整桌面应用 + PKG 安装包 + CLI 守护 + 只读 MCP 预览。** 守护进程以 root 身份运行，会修改全局休眠设置。请保持通风，放进背包前先暂停（或使用**携带模式**）并确认电脑能睡眠。休眠会中断远程连接，插电不一定能唤醒电脑。
 >
-> * **正式功能**：合盖保活、两段式深度节能与主动休眠、过热保护、独立 Watchdog、`DISPLAY_MODE` 显示策略（`always-on` / `system` / `lid-off`）以及结构化 CLI（`status --json`、`explain`、`doctor`）。
-> * **预览功能**：中英双语 SwiftUI 菜单栏应用（`lidfox menu` / `LidFox.app`）和只读 stdio MCP 服务（`lidfox mcp`）。
+> * **正式功能**：合盖保活、两段式深度节能与主动休眠（支持默认 2% 单向电量回差 `BATTERY_HYSTERESIS=2`）、过热保护、独立 Watchdog、`DISPLAY_MODE` 显示策略（`always-on` / `system` / `lid-off`）、携带模式（`lidfox travel`）、`/Applications/LidFox.app`（支持 `SMAppService` 登录自启与合盖瞬时锁屏 `⌘L`）、全局 `/usr/local/bin/lidfox` 命令及 `.pkg` 安装包。
+> * **预览功能**：只读 stdio MCP 服务（`lidfox mcp`）。
 > * **技术储备**：`LidFoxCore`、`LidFoxControl`、`LidFoxScheduler` 与 `LidFoxPower`（已独立编译并通过模拟测试，为后续原生 Swift 守护重构打基础）。
 
 ## 默认行为
@@ -42,14 +42,21 @@ echo "Now drawing from 'Battery Power'
 
 这些命令不会注册系统服务或修改电源设置。最后一条在默认配置下输出 `0 low_battery`，表示不应保活，不会真的让电脑睡眠。M4 MacBook Air 上已有部分实机验证，范围和待验证项见[兼容性记录](COMPATIBILITY.md)。
 
-### 2. 在电脑旁安装并检查
+### 2. 安装（PKG 安装包或源码安装）
+
+**方式一 — 下载 `.pkg` 安装包（推荐普通用户）：**
+
+从 [GitHub Releases](https://github.com/13982720426/lidfox/releases) 下载 `LidFox-<version>-arm64.pkg`（可用 `.sha256` 校验）。安装器会将应用安装到 `/Applications/LidFox.app`、配置 `/usr/local/bin/lidfox` 全局命令、保留原有 `config.conf` 并启动双守护服务。
+
+> **注意**：当前 `.pkg` 尚未经过 Apple 公证，首次打开时系统可能会拦截，请在 **系统设置 → 隐私与安全性** 点击 **仍要打开**。
+
+**方式二 — 从源码编译安装：**
 
 仅从可信且已审查的源码安装。先停用其他防休眠工具；安装器发现 LidGuard 的系统服务文件时会退出。**安装会立即启动两个服务，并设置开机运行。** 升级保留已安装的配置。请保留安装器输出的备份路径。
 
 ```sh
-sudo ./scripts/install.sh
-fox=/Library/PrivilegedHelperTools/org.lidfox.daemon/lidfox
-"$fox" status
+sudo ./scripts/install.sh            # 完整安装（加 --cli-only 仅装 CLI）
+lidfox status                        # 全局命令 /usr/local/bin/lidfox
 ```
 
 正常时可见 `Daemon=RUNNING`、`Watchdog=RUNNING` 和 `config=ok`。这说明进程与心跳正常，不代表远程连接已经通过验证。首次无人值守前，请在本机验证合盖连接、暂停和恢复。
@@ -60,10 +67,10 @@ fox=/Library/PrivilegedHelperTools/org.lidfox.daemon/lidfox
 
 | 想做的事 | 操作 |
 | --- | --- |
-| 暂停 | `sudo "$fox" pause`，等待一轮检查后用 `"$fox" status` 确认 `Pause requested` 和 `SleepDisabled=0` |
-| 恢复 | `sudo "$fox" resume`，下一轮按当前供电、电量和热压力重新判断 |
-| 修改阈值 | 以管理员权限编辑安装目录下的 `config.conf`，用 `"$fox" validate` 检查，再用 `"$fox" status` 核对实际加载结果 |
-| 显示与诊断（`v1.4+`） | 支持 `"$fox" status --json`、`"$fox" explain`、`"$fox" doctor`、`"$fox" display mode`、`"$fox" display off`、`"$fox" display wake`、`"$fox" menu`（SwiftUI 菜单栏预览）及 `"$fox" mcp`（只读 MCP 预览）。`DISPLAY_MODE`：`always-on` 保活时保持屏幕亮（无外接屏远程推荐）；`system` 不阻止系统自动熄屏；`lid-off` 开盖保活、合盖释放显示保活请求（释放不等于立即强制熄屏）。 |
+| 暂停 / 携带 | `sudo lidfox pause`（需手动恢复）或 `sudo lidfox travel`（携带模式：立即释放防休眠，下次开盖自动恢复保活） |
+| 恢复 | `sudo lidfox resume`，下一轮按当前供电、电量和热压力重新判断 |
+| 修改阈值 | 在菜单栏「配置」页修改或切换预设（日常、远程、省电、长续航、服务器），或编辑 `config.conf` 后运行 `lidfox validate` |
+| 显示与诊断（`v1.4+`） | 支持 `lidfox status --json`、`lidfox explain`、`lidfox doctor`、`lidfox doctor --export`、`lidfox display mode`、`lidfox display off`、`lidfox display wake`、`lidfox menu` 及 `lidfox mcp`（只读 MCP 预览）。`DISPLAY_MODE`：`always-on` 保活时保持屏幕亮（无外接屏远程推荐）；`system` 不阻止系统自动熄屏；`lid-off` 开盖保活、合盖释放显示保活请求。 |
 
 配置会自动重载。`validate` 检查格式和取值，不负责应用更改。若 `status` 显示 `config=invalid`，请先检查有无重复键、未知字段或越界值。
 
@@ -78,7 +85,7 @@ DEEP_SAVE_THRESHOLD=40
 LOW_BATTERY_THRESHOLD=20
 ```
 
-按此示例，电量从 41% 降至 **40%** 时开启低电量模式、关闭 Power Nap，其他保护未触发时继续保活；降至 **20%** 时解除保活，宽限期后复查并请求休眠。若节能设为 10、休眠设为 20，仍从 20% 开始节能。当前正式守护进程采用直接阈值判断，不使用电量回差。
+按此示例，电量从 41% 降至 **40%** 时开启低电量模式、关闭 Power Nap，其他保护未触发时继续保活；降至 **20%** 时解除保活，宽限期后复查并请求休眠。若节能设为 10、休眠设为 20，仍从 20% 开始节能。默认配置 `BATTERY_HYSTERESIS=2` 启用 2% 单向回差：进入保护严格按阈值，退出需回升至 `min(100, 阈值 + 2%)` 以上（插电立即解除）。
 
 `ENABLE_ACTIVE_SLEEP=0` 只关闭主动休眠请求，低电量时仍解除保活。`ENABLE_DEEP_SAVE=0` 只关闭电池配置切换。节能期间手动调整 `lowpowermode` 或 `powernap` 可能被纠正或在恢复时被原值覆盖。
 

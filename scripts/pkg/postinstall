@@ -1,0 +1,62 @@
+#!/bin/bash
+set -eu
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+
+label="org.lidfox.daemon"
+watchdog_label="org.lidfox.watchdog"
+base="/Library/PrivilegedHelperTools/$label"
+plist="/Library/LaunchDaemons/$label.plist"
+watchdog_plist="/Library/LaunchDaemons/$watchdog_label.plist"
+
+# Global CLI symlink
+mkdir -p /usr/local/bin
+ln -sfn "$base/lidfox" /usr/local/bin/lidfox
+
+# Clean up legacy app location and stop old menu bar instances if upgrading
+pkill -x LidFox || true
+rm -rf "$base/LidFox.app"
+
+# Snapshot original SleepDisabled on first install
+if [[ ! -f "$base/original" ]]; then
+  current_flag=$(pmset -g | awk '$1=="SleepDisabled"{print $2; exit}')
+  if [[ "$current_flag" != "0" && "$current_flag" != "1" ]]; then
+    current_flag=0
+  fi
+  umask 077
+  printf '%s\n' "$current_flag" > "$base/original"
+  umask 022
+fi
+
+# Preserve user configuration on upgrade; install default on fresh install
+if [[ ! -f "$base/config.conf" && -f "$base/config.default.conf" ]]; then
+  install -o root -g wheel -m 644 "$base/config.default.conf" "$base/config.conf"
+fi
+
+"$base/lidfox" validate
+
+for svc in "$watchdog_label" "$label"; do
+  if launchctl print "system/$svc" >/dev/null 2>&1; then
+    launchctl bootout "system/$svc" || true
+    for _ in $(seq 1 12); do
+      sleep 1
+      if ! launchctl print "system/$svc" >/dev/null 2>&1; then break; fi
+    done
+  fi
+done
+
+start_one() {
+  local svc=$1 svc_plist=$2
+  for _ in 1 2 3 4 5; do
+    if launchctl bootstrap system "$svc_plist"; then return 0; fi
+    sleep 2
+    if launchctl print "system/$svc" >/dev/null 2>&1; then
+      launchctl kickstart -k "system/$svc"
+      return $?
+    fi
+  done
+  return 1
+}
+
+start_one "$label" "$plist"
+start_one "$watchdog_label" "$watchdog_plist"
+exit 0
