@@ -4,6 +4,22 @@ All notable changes to LidFox are documented in this file.
 
 ## [Unreleased]
 
+## [1.4.1] - 2026-12-30
+
+### Added
+- Immediate Lock Screen button (`⌘L` shortcut in menu bar) and default-enabled **Lock Screen on Lid Close** toggle powered by instant IOKit `IOPMrootDomain` clamshell notifications.
+- `daemonStatus` field (`RUNNING`, `AWAITING_HEARTBEAT`, `STALE`, `STOPPED`) in `doctor --json`, plus `effective.source` and structured JSON assertions in `tests/cli.sh`.
+
+### Fixed & Improved
+- `status --json` now separates raw `configured.deepSaveThreshold` from `effective` thresholds, and `report_field` matches exact token boundaries.
+- Menu bar UI (`LidFox.app`):
+  - Distinguishes `running`, `awaitingHeartbeat`, `stale`, `stopped`, and `unknown` daemon states and marks offline next-transition hints as simulated.
+  - Replaced `onChange(of:perform:)` with binding-based tab handling to eliminate macOS 14+ deprecation warnings.
+  - Rebuilt numeric input fields for free deletion/typing, empty-field save blocking, and 1% boundary-clamping steppers.
+  - Defaulted both Daily and Remote presets to `always-on` display mode for reliable headless remote desktop sessions.
+  - Folded infrequent settings (Thermal Guard, Check Interval, Sleep Grace) into collapsible Advanced Settings, simplified `?` help text, tightened popover height, and shortened bottom action label to `Quit`.
+- Removed stale `v1.3.0` behavior qualifiers from `README.md`, `README.zh-CN.md`, and `SECURITY.md`, and updated `COMPATIBILITY.md`.
+
 ## [1.4.0] - 2026-12-29
 
 ### Added

@@ -4,7 +4,7 @@ LidFox installs two system services, `org.lidfox.daemon` and `org.lidfox.watchdo
 
 ## Version scope
 
-This guidance covers `v1.4.0` (the CLI daemons, the preview `LidFox.app` menu bar UI, and the preview read-only `lidfox-mcp` server). Please identify the exact tag or commit in a report.
+This guidance covers `v1.4.1` (the CLI daemons, the preview `LidFox.app` menu bar UI, and the preview read-only `lidfox-mcp` server). Please identify the exact tag or commit in a report.
 - **Menu bar UI (`LidFox.app`)**: reads status as the current user and invokes macOS administrator authorization prompts for configuration writes or pause/resume.
 - **MCP server (`lidfox-mcp`)**: exposes read-only tools only (`status`, `diagnose`, `explain`, `battery_stats`) and explicitly blocks `shutdown`, `uninstall`, and `protection.disable`.
 
@@ -29,7 +29,7 @@ Include the LidFox version, macOS version, Mac model, affected operation, observ
    pmset -g custom
    ```
 
-2. **If the daemon responds**, run `sudo "$fox" pause`. Wait one check cycle and repeat the checks above. Look for `Pause requested`, `SleepDisabled=0` and the expected battery settings. In v1.3.0 the daemon continues to enforce `0` while paused, but the Watchdog skips recovery. A pause marker alone does not prove restoration.
+2. **If the daemon responds**, run `sudo "$fox" pause`. Wait one check cycle and repeat the checks above. Look for `Pause requested`, `SleepDisabled=0` and the expected battery settings. While paused, the daemon continues to enforce `0`, while the Watchdog skips recovery. A pause marker alone does not prove restoration.
 
 3. **If the daemon stops responding**, the Watchdog may attempt recovery only while unpaused. Check actual settings rather than relying on a timeout. Keep the installer backup and any `deep.original` snapshot. If removing LidFox, use the [documented uninstall procedure](README.md#removal-and-recovery). Uninstall removes the installed configuration and may restore an original sleep switch of `1`.
 

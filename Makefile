@@ -25,10 +25,10 @@ build/lidfox-mcp: src/LidFoxMCP.swift
 	@mkdir -p build
 	swiftc -O $< -o $@
 
-build/LidFox.app/Contents/MacOS/LidFox: src/LidFoxApp.swift config/LidFoxApp-Info.plist
+build/LidFox.app/Contents/MacOS/LidFox: src/LidFoxApp.swift src/LidLockStateMachine.swift config/LidFoxApp-Info.plist
 	@mkdir -p build/LidFox.app/Contents/MacOS
 	@cp config/LidFoxApp-Info.plist build/LidFox.app/Contents/Info.plist
-	swiftc -O -parse-as-library src/LidFoxApp.swift -o $@
+	swiftc -O -parse-as-library src/LidLockStateMachine.swift src/LidFoxApp.swift -o $@
 	codesign --force --sign - build/LidFox.app
 
 build/display-monitor: tools/Display.swift

@@ -15,8 +15,8 @@ struct ProfileDiffItem: Codable, Equatable {
 
 enum ProfileManager {
     static let presets: [String: ProfilePreset] = [
-        "daily": ProfilePreset(name: "daily", displayMode: "system", deepSaveThreshold: 20, lowBatteryThreshold: 20),
-        "remote": ProfilePreset(name: "remote", displayMode: "lid-off", deepSaveThreshold: 35, lowBatteryThreshold: 20),
+        "daily": ProfilePreset(name: "daily", displayMode: "always-on", deepSaveThreshold: 20, lowBatteryThreshold: 20),
+        "remote": ProfilePreset(name: "remote", displayMode: "always-on", deepSaveThreshold: 35, lowBatteryThreshold: 20),
         "saver": ProfilePreset(name: "saver", displayMode: "system", deepSaveThreshold: 50, lowBatteryThreshold: 25),
         "server": ProfilePreset(name: "server", displayMode: "always-on", deepSaveThreshold: 15, lowBatteryThreshold: 10)
     ]
@@ -160,7 +160,7 @@ func runSelfTest() -> Int32 {
     // 1. Profile diff preview
     let cur = ["displayMode": "always-on", "deepSaveThreshold": "20", "lowBatteryThreshold": "20"]
     guard let diffs = ProfileManager.previewDiff(to: "remote", current: cur) else { return 1 }
-    check(diffs.count == 2, "remote profile diff count")
+    check(diffs.count == 1, "remote profile diff count")
     check(ProfileManager.previewDiff(to: "nonexistent", current: cur) == nil, "nonexistent profile nil")
 
     // 2. WakeManager ownership & validation

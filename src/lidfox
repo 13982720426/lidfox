@@ -10,7 +10,7 @@ log=/var/log/lidfox.log
 battery_log=/var/log/lidfox-battery.log
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-version=1.4.0
+version=1.4.1
 # 源码目录只允许只读命令，避免误启动第二个守护程序。
 heartbeat="$base/heartbeat"
 config_seen=0
@@ -438,9 +438,9 @@ json_escape(){
 }
 
 report_field(){
-  local rep=$1 key=$2 def=${3:-}
-  if [[ "$rep" == *"$key="* ]]; then
-    local v=${rep#*"$key="}
+  local rep=" $1" key=$2 def=${3:-}
+  if [[ "$rep" == *" $key="* ]]; then
+    local v=${rep#*" $key="}
     echo "${v%% *}"
   else
     echo "$def"
@@ -450,16 +450,24 @@ report_field(){
 collect_runtime_status(){
   st_daemon_pid=$(launchctl print "system/$label" 2>/dev/null | awk '$1=="pid"{print $3;exit}')
   st_daemon_health=STOPPED st_daemon_age=-1 st_report=''
-  if [[ -n "$st_daemon_pid" ]]; then st_daemon_health=STARTING_OR_STALE; fi
+  st_daemon_detail=STOPPED
+  if [[ -n "$st_daemon_pid" ]]; then
+    st_daemon_health=STARTING_OR_STALE
+    st_daemon_detail=AWAITING_HEARTBEAT
+  fi
   if [[ -r "$heartbeat" ]]; then
     local ts
     read -r ts st_report < "$heartbeat" || true
     if [[ "$ts" =~ ^[1-9][0-9]{0,10}$ ]]; then st_daemon_age=$(($(clock)-ts)); fi
     local interval
     interval=$(report_field "$st_report" interval "")
-    if [[ -n "$st_daemon_pid" && "$st_report" == "pid=$st_daemon_pid "* && "$interval" =~ ^[1-9][0-9]?$ ]] &&
-       ((st_daemon_age>=0 && st_daemon_age<30+3*interval)); then
-      st_daemon_health=RUNNING
+    if [[ -n "$st_daemon_pid" && "$st_report" == "pid=$st_daemon_pid "* && "$interval" =~ ^[1-9][0-9]?$ ]] && ((interval >= 1 && interval <= 60)); then
+      if ((st_daemon_age >= 30+3*interval)); then
+        st_daemon_detail=STALE
+      elif ((st_daemon_age >= 0)); then
+        st_daemon_health=RUNNING
+        st_daemon_detail=RUNNING
+      fi
     fi
   fi
   st_watchdog_pid=$(launchctl print system/org.lidfox.watchdog 2>/dev/null | awk '$1=="pid"{print $3;exit}')
@@ -488,19 +496,21 @@ status(){
   collect_runtime_status
   if ((json)); then
     local pol="unknown" dmode="$DISPLAY_MODE" dpid="off" dstate="unknown" dthresh="$effective_deep" sthresh="$LOW_BATTERY_THRESHOLD" chealth="unknown"
-    local last_pol last_deep
+    local last_pol last_deep source=calculated
+    [[ "$config_health" == ok ]] || source=defaults
     last_pol=$(report_field "$st_report" policy "unknown")
     last_deep=$(report_field "$st_report" deep "unknown")
     if [[ "$st_daemon_health" == RUNNING ]]; then
       pol=$last_pol
-      dmode=$(report_field "$st_report" display_mode "$DISPLAY_MODE")
+      dmode=$(report_field "$st_report" display_mode unknown)
       dpid=$(report_field "$st_report" display "off")
       dstate=$last_deep
-      dthresh=$(report_field "$st_report" deep_threshold "$effective_deep")
-      sthresh=$(report_field "$st_report" threshold "$LOW_BATTERY_THRESHOLD")
+      dthresh=$(report_field "$st_report" deep_threshold null)
+      sthresh=$(report_field "$st_report" threshold null)
+      source=daemon
       chealth=$(report_field "$st_report" config "$config_health")
     fi
-    printf '{"version":"%s","daemon":{"status":"%s","pid":%s,"heartbeatAge":%s},"watchdog":{"status":"%s","pid":%s,"heartbeatAge":%s},"powerSource":"%s","batteryPct":%s,"lidClosed":"%s","sleepDisabled":%s,"thermalState":"%s","paused":%s,"policy":"%s","displayMode":"%s","displayPid":"%s","deepSave":"%s","deepSaveThreshold":%s,"lowBatteryThreshold":%s,"configHealth":"%s","configured":{"displayMode":"%s","deepSaveThreshold":%s,"lowBatteryThreshold":%s,"configHealth":"%s"},"lastReport":{"policy":"%s","deepSave":"%s","heartbeatAge":%s}}\n' \
+    printf '{"version":"%s","daemon":{"status":"%s","pid":%s,"heartbeatAge":%s},"watchdog":{"status":"%s","pid":%s,"heartbeatAge":%s},"powerSource":"%s","batteryPct":%s,"lidClosed":"%s","sleepDisabled":%s,"thermalState":"%s","paused":%s,"policy":"%s","displayMode":"%s","displayPid":"%s","deepSave":"%s","deepSaveThreshold":%s,"lowBatteryThreshold":%s,"configHealth":"%s","configured":{"displayMode":"%s","deepSaveThreshold":%s,"lowBatteryThreshold":%s,"configHealth":"%s"},"effective":{"source":"%s","displayMode":"%s","deepSaveThreshold":%s,"lowBatteryThreshold":%s},"lastReport":{"policy":"%s","deepSave":"%s","heartbeatAge":%s}}\n' \
       "$(json_escape "$version")" \
       "$(json_escape "$st_daemon_health")" "${st_daemon_pid:-null}" "$st_daemon_age" \
       "$(json_escape "$st_watchdog_health")" "${st_watchdog_pid:-null}" "$st_watchdog_age" \
@@ -509,7 +519,8 @@ status(){
       "$( ((st_paused)) && echo true || echo false )" \
       "$(json_escape "$pol")" "$(json_escape "$dmode")" "$(json_escape "$dpid")" \
       "$(json_escape "$dstate")" "$dthresh" "$sthresh" "$(json_escape "$chealth")" \
-      "$(json_escape "$DISPLAY_MODE")" "$effective_deep" "$LOW_BATTERY_THRESHOLD" "$(json_escape "$config_health")" \
+      "$(json_escape "$DISPLAY_MODE")" "$DEEP_SAVE_THRESHOLD" "$LOW_BATTERY_THRESHOLD" "$(json_escape "$config_health")" \
+      "$source" "$(json_escape "$dmode")" "$dthresh" "$sthresh" \
       "$(json_escape "$last_pol")" "$(json_escape "$last_deep")" "$st_daemon_age"
     [[ "$st_daemon_health" == RUNNING && "$st_watchdog_health" == RUNNING ]]
     return
@@ -649,8 +660,8 @@ doctor_cmd(){
     overall="degraded"
   fi
   if ((json)); then
-    printf '{"healthy":%s,"status":"%s","checks":{"config":"%s","thermalCheck":"%s","daemon":"%s","watchdog":"%s","conflictingDaemons":"%s","externalAssertions":"%s"},"conflicts":"%s","externalAssertions":"%s"}\n' \
-      "$( ((fail==0)) && echo true || echo false )" "$overall" \
+    printf '{"healthy":%s,"status":"%s","daemonStatus":"%s","checks":{"config":"%s","thermalCheck":"%s","daemon":"%s","watchdog":"%s","conflictingDaemons":"%s","externalAssertions":"%s"},"conflicts":"%s","externalAssertions":"%s"}\n' \
+      "$( ((fail==0)) && echo true || echo false )" "$overall" "$st_daemon_detail" \
       "$cfg_status" "$therm_status" "$daemon_status" "$watchdog_status" "$conflict_status" "$assert_status" \
       "$(json_escape "$conflicts")" "$(json_escape "$ext_asserts")"
     return "$fail"

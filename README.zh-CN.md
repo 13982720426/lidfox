@@ -7,7 +7,7 @@ LidFox 让 MacBook 合盖后继续运行，方便长期远程访问。使用电�
 
 [English](README.md) · [快速开始](#快速开始) · [兼容性与验证](COMPATIBILITY.md) · [默认配置](config/config.conf) · [安全与恢复](SECURITY.md)
 
-> **v1.4.0 · CLI 守护 + 菜单栏界面预览 + 只读 MCP 预览。** 守护进程以 root 身份运行，会修改全局休眠设置。请保持通风，放进背包前先暂停并确认电脑能睡眠。休眠会中断远程连接，插电不一定能唤醒电脑。
+> **v1.4.1 · CLI 守护 + 菜单栏界面预览 + 只读 MCP 预览。** 守护进程以 root 身份运行，会修改全局休眠设置。请保持通风，放进背包前先暂停并确认电脑能睡眠。休眠会中断远程连接，插电不一定能唤醒电脑。
 >
 > * **正式功能**：合盖保活、两段式深度节能与主动休眠、过热保护、独立 Watchdog、`DISPLAY_MODE` 显示策略（`always-on` / `system` / `lid-off`）以及结构化 CLI（`status --json`、`explain`、`doctor`）。
 > * **预览功能**：中英双语 SwiftUI 菜单栏应用（`lidfox menu` / `LidFox.app`）和只读 stdio MCP 服务（`lidfox mcp`）。
@@ -63,11 +63,11 @@ fox=/Library/PrivilegedHelperTools/org.lidfox.daemon/lidfox
 | 暂停 | `sudo "$fox" pause`，等待一轮检查后用 `"$fox" status` 确认 `Pause requested` 和 `SleepDisabled=0` |
 | 恢复 | `sudo "$fox" resume`，下一轮按当前供电、电量和热压力重新判断 |
 | 修改阈值 | 以管理员权限编辑安装目录下的 `config.conf`，用 `"$fox" validate` 检查，再用 `"$fox" status` 核对实际加载结果 |
-| 显示与诊断（`v1.4.0`） | 支持 `"$fox" status --json`、`"$fox" explain`、`"$fox" doctor`、`"$fox" display mode`、`"$fox" display off`、`"$fox" display wake`、`"$fox" menu`（SwiftUI 菜单栏预览）及 `"$fox" mcp`（只读 MCP 预览）。`DISPLAY_MODE`：`always-on` 保活时保持屏幕亮；`system` 不阻止系统自动熄屏；`lid-off` 开盖保活、合盖释放显示保活请求（释放不等于立即强制熄屏）。 |
+| 显示与诊断（`v1.4+`） | 支持 `"$fox" status --json`、`"$fox" explain`、`"$fox" doctor`、`"$fox" display mode`、`"$fox" display off`、`"$fox" display wake`、`"$fox" menu`（SwiftUI 菜单栏预览）及 `"$fox" mcp`（只读 MCP 预览）。`DISPLAY_MODE`：`always-on` 保活时保持屏幕亮（无外接屏远程推荐）；`system` 不阻止系统自动熄屏；`lid-off` 开盖保活、合盖释放显示保活请求（释放不等于立即强制熄屏）。 |
 
 配置会自动重载。`validate` 检查格式和取值，不负责应用更改。若 `status` 显示 `config=invalid`，请先检查有无重复键、未知字段或越界值。
 
-暂停不会停止服务。v1.3.0 暂停时仍会把外部改成的 `SleepDisabled=1` 纠正为 `0`，Watchdog 则跳过恢复。
+暂停不会停止服务。暂停期间，守护进程仍会把外部改成的 `SleepDisabled=1` 纠正为 `0`，Watchdog 则跳过恢复。
 
 ## 两段式节能
 
@@ -78,7 +78,7 @@ DEEP_SAVE_THRESHOLD=40
 LOW_BATTERY_THRESHOLD=20
 ```
 
-按此示例，电量从 41% 降至 **40%** 时开启低电量模式、关闭 Power Nap，其他保护未触发时继续保活；降至 **20%** 时解除保活，宽限期后复查并请求休眠。若节能设为 10、休眠设为 20，仍从 20% 开始节能。v1.3.0 没有电量回差。
+按此示例，电量从 41% 降至 **40%** 时开启低电量模式、关闭 Power Nap，其他保护未触发时继续保活；降至 **20%** 时解除保活，宽限期后复查并请求休眠。若节能设为 10、休眠设为 20，仍从 20% 开始节能。当前正式守护进程采用直接阈值判断，不使用电量回差。
 
 `ENABLE_ACTIVE_SLEEP=0` 只关闭主动休眠请求，低电量时仍解除保活。`ENABLE_DEEP_SAVE=0` 只关闭电池配置切换。节能期间手动调整 `lowpowermode` 或 `powernap` 可能被纠正或在恢复时被原值覆盖。
 

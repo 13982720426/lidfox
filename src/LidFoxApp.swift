@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import IOKit
 
 struct LidFoxExplainSnapshot: Decodable {
     let decision: String
@@ -21,11 +22,28 @@ struct LidFoxExplainSnapshot: Decodable {
 }
 
 struct LidFoxDoctorReport: Decodable {
+    let daemonStatus: String?
     let healthy: Bool
     let status: String
     let checks: [String: String]
     let conflicts: String
     let externalAssertions: String
+}
+
+struct LidFoxStatusThresholds: Decodable {
+    let source: String?
+    let displayMode: String
+    let deepSaveThreshold: Int
+    let lowBatteryThreshold: Int
+    let configHealth: String?
+}
+
+struct LidFoxStatusSnapshot: Decodable {
+    let paused: Bool
+    let policy: String
+    let deepSave: String
+    let configured: LidFoxStatusThresholds
+    let effective: LidFoxStatusThresholds
 }
 
 struct EditableConfig: Codable, Equatable {
@@ -120,6 +138,7 @@ enum FoxMenuIcon {
 @MainActor
 final class LidFoxViewModel: ObservableObject {
     @Published var snapshot: LidFoxExplainSnapshot?
+    @Published var statusReport: LidFoxStatusSnapshot?
     @Published var doctor: LidFoxDoctorReport?
     @Published var draft = EditableConfig()
     @Published var savedConfig = EditableConfig()
@@ -128,29 +147,99 @@ final class LidFoxViewModel: ObservableObject {
     @Published var actionMessage: String?
     @Published var lastRefreshedAt: Date?
     @Published var isBusy = false
+    @Published var invalidFields: Set<String> = []
+    @Published var syncNonce = 0
+    @Published var lockOnLidClose: Bool = (UserDefaults.standard.object(forKey: "lidfox_lock_on_lid_close") as? Bool) ?? true {
+        didSet { UserDefaults.standard.set(lockOnLidClose, forKey: "lidfox_lock_on_lid_close") }
+    }
 
     private var timer: Timer?
     private var isRefreshing = false
     private var hasLoadedConfigOnce = false
+    private let lidStateMachine = LidLockStateMachine()
+    private var lidMonitor: LidMonitor?
     private let cliPath = "/Library/PrivilegedHelperTools/org.lidfox.daemon/lidfox"
     private let configPath = "/Library/PrivilegedHelperTools/org.lidfox.daemon/config.conf"
     private let profilesKey = "lidfox_custom_profiles"
 
     init() {
         loadSavedProfiles()
+        let monitor = LidMonitor(
+            onInitialState: { [weak self] closed in
+                self?.lidStateMachine.initialize(closed: closed)
+            },
+            onLidStateChanged: { [weak self] closed in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.lidStateMachine.receiveIOKit(closed: closed, lockEnabled: self.lockOnLidClose) {
+                        self.lockScreenNow()
+                    }
+                }
+            }
+        )
+        monitor.start()
+        self.lidMonitor = monitor
         refresh()
         timer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refresh() }
         }
     }
 
+    enum DaemonState {
+        case running
+        case awaitingHeartbeat
+        case stale
+        case stopped
+        case unknown
+    }
+
     var hasUnsavedChanges: Bool { draft != savedConfig }
-    var isDaemonRunning: Bool { doctor?.checks["daemon"] == "ok" }
+    var daemonState: DaemonState {
+        guard let doc = doctor else { return .unknown }
+        switch doc.daemonStatus {
+        case "RUNNING": return .running
+        case "AWAITING_HEARTBEAT": return .awaitingHeartbeat
+        case "STALE": return .stale
+        case "STOPPED": return .stopped
+        case nil: return doc.checks["daemon"] == "ok" ? .running : .unknown
+        default: return .unknown
+        }
+    }
+    var isDaemonRunning: Bool { daemonState == .running }
+
+    var livePaused: Bool {
+        if isDaemonRunning, let st = statusReport { return st.paused }
+        return snapshot?.paused ?? false
+    }
+
+    var liveDeepSaveActive: Bool {
+        if isDaemonRunning, let st = statusReport { return st.deepSave == "active" }
+        return snapshot?.deepSaveActual ?? false
+    }
+
+    func liveDecision(for s: LidFoxExplainSnapshot) -> String {
+        guard isDaemonRunning, let st = statusReport else { return s.decision }
+        switch st.policy {
+        case "thermal_protection": return "THERMAL_THROTTLE"
+        case "low_battery": return s.activeSleepEnabled ? "LOW_BATTERY_SLEEP" : "ALLOW_SLEEP"
+        case "battery_ok", "ac_power": return "KEEP_AWAKE"
+        default: return s.decision
+        }
+    }
 
     func discardDraft() {
         if draft != savedConfig {
             draft = savedConfig
         }
+        invalidFields.removeAll()
+        syncNonce += 1
+        actionMessage = nil
+    }
+
+    func resetDraft() {
+        draft = savedConfig
+        invalidFields.removeAll()
+        syncNonce += 1
         actionMessage = nil
     }
 
@@ -163,6 +252,8 @@ final class LidFoxViewModel: ObservableObject {
 
     func applySavedProfile(_ profile: SavedProfile) {
         draft = profile.config
+        invalidFields.removeAll()
+        syncNonce += 1
     }
 
     func renameSavedProfile(id: UUID, newName: String) {
@@ -189,19 +280,58 @@ final class LidFoxViewModel: ObservableObject {
         }
     }
 
+    private typealias LockScreenFn = @convention(c) () -> Void
+    private static let lockScreenFn: LockScreenFn? = {
+        guard let handle = dlopen("/System/Library/PrivateFrameworks/login.framework/Versions/Current/login", RTLD_LAZY),
+              let sym = dlsym(handle, "SACLockScreenImmediate") else {
+            return nil
+        }
+        return unsafeBitCast(sym, to: LockScreenFn.self)
+    }()
+
+    @discardableResult
+    func lockScreenNow(manual: Bool = false) -> Bool {
+        guard let fn = Self.lockScreenFn else {
+            let zh = (UserDefaults.standard.string(forKey: "lidfox_lang") ?? (Locale.preferredLanguages.first?.hasPrefix("zh") == true ? "zh" : "en")) == "zh"
+            setActionMessage(zh ? "锁屏失败：无法调用系统锁屏接口" : "Screen lock failed: system lock unavailable")
+            return false
+        }
+        fn()
+        verifyScreenLockedSoon(manual: manual)
+        return true
+    }
+
+    private func verifyScreenLockedSoon(manual: Bool) {
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            guard let self else { return }
+            guard manual || self.lidStateMachine.currentLidClosed == true else { return }
+            let dict = CGSessionCopyCurrentDictionary() as? [String: Any]
+            let locked = (dict?["CGSSessionScreenIsLocked"] as? Bool == true)
+                || (dict?["CGSSessionScreenIsLocked"] as? Int == 1)
+            if !locked {
+                let zh = (UserDefaults.standard.string(forKey: "lidfox_lang") ?? (Locale.preferredLanguages.first?.hasPrefix("zh") == true ? "zh" : "en")) == "zh"
+                self.setActionMessage(zh ? "已发送锁屏请求，但未确认系统已锁定" : "Lock requested, but screen lock could not be confirmed")
+            }
+        }
+    }
+
     func refresh() {
         guard !isRefreshing else { return }
         guard FileManager.default.isExecutableFile(atPath: cliPath) else {
             snapshot = nil
+            statusReport = nil
             doctor = nil
             lastError = "LidFox 守护程序尚未安装"
             return
         }
         isRefreshing = true
+        let pollSeq = lidStateMachine.beginAsyncPoll()
         let exe = cliPath
         let cfgPath = configPath
         Task.detached(priority: .utility) {
             let snapRes = Self.fetchJSON(executable: exe, arguments: ["explain", "--json"], as: LidFoxExplainSnapshot.self)
+            let stRes = Self.fetchJSON(executable: exe, arguments: ["status", "--json"], as: LidFoxStatusSnapshot.self)
             let docRes = Self.fetchJSON(executable: exe, arguments: ["doctor", "--json"], as: LidFoxDoctorReport.self)
             let parsedCfg = Self.readConfigFile(cfgPath)
             await MainActor.run {
@@ -211,9 +341,22 @@ final class LidFoxViewModel: ObservableObject {
                     self.snapshot = snap
                     self.lastError = nil
                     self.lastRefreshedAt = Date()
+                    self.lidStateMachine.receivePoll(
+                        LidReading(cliValue: snap.lidClosed),
+                        pollSeq: pollSeq,
+                        lockEnabled: self.lockOnLidClose
+                    ) {
+                        self.lockScreenNow()
+                    }
                 case .failure(let err):
                     self.snapshot = nil
                     self.lastError = err.localizedDescription
+                }
+                switch stRes {
+                case .success(let st):
+                    self.statusReport = st
+                case .failure:
+                    self.statusReport = nil
                 }
                 switch docRes {
                 case .success(let doc):
@@ -236,13 +379,13 @@ final class LidFoxViewModel: ObservableObject {
     func applyPreset(_ name: String) {
         switch name {
         case "daily":
-            draft.displayMode = "system"
+            draft.displayMode = "always-on"
             draft.deepSaveThreshold = 20
             draft.sleepThreshold = 20
             draft.enableDeepSave = true
             draft.enableActiveSleep = true
         case "remote":
-            draft.displayMode = "lid-off"
+            draft.displayMode = "always-on"
             draft.deepSaveThreshold = 35
             draft.sleepThreshold = 20
             draft.enableDeepSave = true
@@ -262,6 +405,8 @@ final class LidFoxViewModel: ObservableObject {
         default:
             break
         }
+        invalidFields.removeAll()
+        syncNonce += 1
     }
 
     func saveDraftConfig() {
@@ -472,9 +617,9 @@ struct LidFoxMenuApp: App {
             return FoxMenuIcon.image(awake: false, paused: false, deepSave: false)
         }
         return FoxMenuIcon.image(
-            awake: s.decision == "KEEP_AWAKE",
-            paused: s.paused,
-            deepSave: s.deepSaveActual
+            awake: vm.liveDecision(for: s) == "KEEP_AWAKE",
+            paused: vm.livePaused,
+            deepSave: vm.liveDeepSaveActive
         )
     }
 }
@@ -486,16 +631,23 @@ struct PopoverContentView: View {
     @State private var newProfileName = ""
     @State private var renamingProfile: SavedProfile?
     @State private var renameText = ""
+    @State private var showAdvancedSettings = false
     @AppStorage("lidfox_lang") private var lang: String = (Locale.preferredLanguages.first?.hasPrefix("zh") == true ? "zh" : "en")
 
     private var zh: Bool { lang == "zh" }
     private func t(_ c: String, _ e: String) -> String { zh ? c : e }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 6) {
             headerView
 
-            Picker("", selection: $tab) {
+            Picker("", selection: Binding(
+                get: { tab },
+                set: { newTab in
+                    tab = newTab
+                    if newTab != .settings { vm.discardDraft() }
+                }
+            )) {
                 ForEach(MenuTab.allCases) { item in
                     Text(item.title(zh: zh)).tag(item)
                 }
@@ -523,7 +675,7 @@ struct PopoverContentView: View {
                 }
             }
             .frame(maxWidth: .infinity)
-            .frame(height: 270, alignment: .topLeading)
+            .frame(height: 238, alignment: .topLeading)
             .transaction { $0.animation = nil }
 
             if let msg = vm.actionMessage {
@@ -536,11 +688,11 @@ struct PopoverContentView: View {
             Divider()
 
             HStack {
-                Text("v1.4.0")
+                Text("v1.4.1")
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
                 Spacer()
-                Button(t("退出界面", "Quit UI")) { NSApplication.shared.terminate(nil) }
+                Button(t("退出", "Quit")) { NSApplication.shared.terminate(nil) }
                     .buttonStyle(.borderless)
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -549,9 +701,6 @@ struct PopoverContentView: View {
         .padding(12)
         .frame(width: 340)
         .background(.regularMaterial)
-        .onChange(of: tab) { newTab in
-            if newTab != .settings { vm.discardDraft() }
-        }
         .onDisappear {
             vm.discardDraft()
         }
@@ -602,18 +751,36 @@ struct PopoverContentView: View {
                 }
                 .font(.subheadline)
 
+                let effDeep = vm.daemonState == .running ? (vm.statusReport?.effective.deepSaveThreshold ?? s.deepSaveThreshold) : s.deepSaveThreshold
+                let effSleep = vm.daemonState == .running ? (vm.statusReport?.effective.lowBatteryThreshold ?? s.lowBatteryThreshold) : s.lowBatteryThreshold
+                let effDecision = vm.liveDecision(for: s)
+                let effPaused = vm.livePaused
+
                 HStack {
                     Text("\(t("热压力", "Thermal")): \(thermalLabel(s.thermalState))")
                     Spacer()
-                    Text("\(t("节能", "Deep")) \(s.deepSaveThreshold)% · \(t("休眠", "Sleep")) \(s.lowBatteryThreshold)%")
+                    Text("\(t("节能", "Deep")) \(effDeep)% · \(t("休眠", "Sleep")) \(effSleep)%")
                 }
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
-                Text("\(t("下一步", "Next")): \(nextTransitionText(s))")
-                    .font(.caption)
-                    .foregroundStyle(.primary.opacity(0.85))
-                    .padding(.top, 2)
+                if vm.statusReport?.configured.configHealth == "invalid" {
+                    Text(t("配置文件有误，守护继续沿用上次有效配置", "Config invalid; daemon keeping last valid settings"))
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                }
+
+                if vm.daemonState == .running {
+                    Text("\(t("下一步", "Next")): \(nextTransitionText(s, decision: effDecision, paused: effPaused, deepThreshold: effDeep, sleepThreshold: effSleep))")
+                        .font(.caption)
+                        .foregroundStyle(.primary.opacity(0.85))
+                        .padding(.top, 2)
+                } else {
+                    Text("\(t("预计策略", "Simulated")): \(nextTransitionText(s, decision: effDecision, paused: effPaused, deepThreshold: effDeep, sleepThreshold: effSleep))")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(.top, 2)
+                }
             }
             .padding(10)
             .background(
@@ -623,25 +790,42 @@ struct PopoverContentView: View {
             )
 
             VStack(alignment: .leading, spacing: 6) {
+                let effDisplayMode = vm.daemonState == .running ? (vm.statusReport?.effective.displayMode ?? s.displayMode) : s.displayMode
+                let effKeepAwake: Bool = {
+                    if vm.daemonState == .running {
+                        guard !vm.livePaused && vm.liveDecision(for: s) == "KEEP_AWAKE" else { return false }
+                        return effDisplayMode == "always-on" || (effDisplayMode == "lid-off" && s.lidClosed != "Yes")
+                    }
+                    return s.displayKeepAwake
+                }()
+                let pendingDisplaySync = vm.daemonState == .running
+                    && vm.statusReport != nil
+                    && vm.statusReport?.configured.displayMode != effDisplayMode
+
                 HStack {
                     Text(t("显示器策略", "Display Policy"))
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.secondary)
+                    if pendingDisplaySync {
+                        Text(t("待同步", "Syncing"))
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                    }
                     Spacer()
-                    Text(s.displayKeepAwake ? t("屏幕保持唤醒", "Display kept awake") : t("允许系统熄屏", "System display sleep"))
+                    Text(effKeepAwake ? t("屏幕保持唤醒", "Display kept awake") : t("允许系统熄屏", "System display sleep"))
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
                 HStack(spacing: 6) {
-                    modeButton(t("常亮", "Always On"), mode: "always-on", current: s.displayMode)
-                    modeButton(t("跟随系统", "System"), mode: "system", current: s.displayMode)
-                    modeButton(t("合盖熄屏", "Lid Off"), mode: "lid-off", current: s.displayMode)
+                    modeButton(t("常亮", "Always On"), mode: "always-on", current: effDisplayMode)
+                    modeButton(t("跟随系统", "System"), mode: "system", current: effDisplayMode)
+                    modeButton(t("合盖熄屏", "Lid Off"), mode: "lid-off", current: effDisplayMode)
                 }
             }
 
-            HStack(spacing: 8) {
-                Button(s.paused ? t("恢复守护", "Resume") : t("暂停守护", "Pause")) {
-                    vm.togglePause(currentlyPaused: s.paused)
+            HStack(spacing: 6) {
+                Button(vm.livePaused ? t("恢复守护", "Resume") : t("暂停守护", "Pause")) {
+                    vm.togglePause(currentlyPaused: vm.livePaused)
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
@@ -654,12 +838,20 @@ struct PopoverContentView: View {
                 .controlSize(.small)
                 .disabled(vm.isBusy)
 
-                Button(t("唤醒屏幕", "Wake Display")) {
+                Button(t("唤醒屏幕", "Wake")) {
                     vm.runUserDisplayAction("wake", label: t("唤醒屏幕", "Wake Display"))
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
                 .disabled(vm.isBusy)
+
+                Button(t("立即锁屏", "Lock")) {
+                    vm.lockScreenNow(manual: true)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .keyboardShortcut("l", modifiers: .command)
+                .help(t("立即锁屏 (⌘L / 系统快捷键 ⌃⌘Q)", "Lock screen now (⌘L / macOS ⌃⌘Q)"))
             }
         } else {
             Text(vm.lastError ?? t("正在读取状态...", "Loading status..."))
@@ -756,30 +948,12 @@ struct PopoverContentView: View {
             }
 
             VStack(alignment: .leading, spacing: 4) {
-                numericSettingRow(
-                    t("深度节能阈值 (%)", "Deep Save (%)"),
-                    help: t("未插电合盖且电量 ≤ 此值时，提前开启低电量模式并关闭 Power Nap；设为高于休眠阈值可先省电保活。", "When on battery with lid closed and charge <= this value, enables Low Power Mode and disables Power Nap while staying awake."),
-                    value: $vm.draft.deepSaveThreshold, range: 0...100, step: 5
-                )
-                numericSettingRow(
-                    t("低电量休眠 (%)", "Sleep Threshold (%)"),
-                    help: t("未插电且电量 ≤ 此值时解除防休眠；若合盖且开启主动休眠，宽限期后会让 Mac 主动休眠以保留电量。", "When on battery and charge <= this value, releases sleep prevention and triggers active sleep if lid is closed."),
-                    value: $vm.draft.sleepThreshold, range: 0...100, step: 5
-                )
-                numericSettingRow(
-                    t("巡检间隔 (秒)", "Check Interval (s)"),
-                    help: t("守护进程每隔多少秒检查一次电源、合盖、温度并纠正系统防休眠偏差（默认 5 秒）。", "How often (in seconds) the daemon checks power, lid, thermal state, and corrects SleepDisabled (default 5s)."),
-                    value: $vm.draft.checkInterval, range: 1...60, step: 1
-                )
-                numericSettingRow(
-                    t("休眠宽限期 (秒)", "Sleep Grace (s)"),
-                    help: t("电量首次跌入低电量阈值后，等待多少秒再次复查确认仍满足条件再发起休眠（避免瞬时读数波动）。", "Grace delay (in seconds) before re-checking conditions and requesting sleep after hitting low battery."),
-                    value: $vm.draft.sleepGraceSeconds, range: 0...600, step: 5
-                )
-
                 HStack {
                     Text(t("显示模式", "Display Mode")).font(.caption)
-                    SettingHelpButton(text: t("控制是否阻止显示器熄屏：常亮=保活时保持屏幕亮；跟随系统=允许按系统设置熄屏；合盖熄屏=仅开盖保活。", "Controls display sleep: Always On keeps displays awake; System lets macOS sleep displays; Lid Off releases display on lid close."))
+                    SettingHelpButton(text: t(
+                        "决定合盖后屏幕怎么处理：\n• 常亮：阻止显示器自动休眠，提高 UU 远程、RustDesk 等远程桌面的连接稳定性（合盖时内置屏背光仍会自动熄灭）\n• 跟随系统：按系统设置自动熄屏，适合纯后台任务\n• 合盖熄屏：开盖常亮、合盖释放屏幕，省电但不适合无外接屏远程",
+                        "Controls display behavior:\n• Always On: Prevents display sleep to improve remote desktop stability (lid sensor still turns off built-in backlight)\n• System: Follows macOS display sleep timer\n• Lid Off: Releases display on lid close (not for headless remote)"
+                    ))
                     Spacer()
                     Picker("", selection: $vm.draft.displayMode) {
                         Text(t("常亮", "Always On")).tag("always-on")
@@ -791,33 +965,90 @@ struct PopoverContentView: View {
                     .frame(width: 140)
                 }
 
+                numericSettingRow(
+                    "deep",
+                    title: t("深度节能电量 (%)", "Deep Save (%)"),
+                    help: t("不插电合盖且电量降到这里时，自动开启系统省电模式来延长续航，同时继续保持联网运行。设得比休眠电量高，就能先省电多撑一会儿。", "On battery with lid closed, turns on Low Power Mode at this level while staying awake. Set higher than Sleep Threshold to save power before sleeping."),
+                    value: $vm.draft.deepSaveThreshold, range: 0...100, step: 1
+                )
+                numericSettingRow(
+                    "sleep",
+                    title: t("低电量休眠 (%)", "Sleep Threshold (%)"),
+                    help: t("不插电且电量降到这里时，停止强制防休眠；如果合着盖，等几秒后让电脑自动休眠，避免电池耗尽。", "On battery, stops keeping the Mac awake at this level and lets it sleep when closed to protect battery life."),
+                    value: $vm.draft.sleepThreshold, range: 0...100, step: 1
+                )
+
                 HStack {
-                    Text(t("过热保护", "Thermal Guard")).font(.caption)
-                    SettingHelpButton(text: t("当系统热压力达到所选等级（如 Serious）时自动暂停防休眠，降温后恢复。", "Automatically suspends keep-awake when macOS thermal pressure reaches the selected level, resuming once cooled."))
-                    Spacer()
-                    Picker("", selection: $vm.draft.thermalThreshold) {
-                        Text(t("禁用", "Disabled")).tag(0)
-                        Text(t("轻度 (1)", "Fair (1)")).tag(1)
-                        Text(t("严重 (2)", "Serious (2)")).tag(2)
-                        Text(t("危急 (3)", "Critical (3)")).tag(3)
-                    }
-                    .labelsHidden()
-                    .font(.caption)
-                    .frame(width: 140)
+                    Toggle(t("低电量时自动省电", "Auto Low Power Mode"), isOn: $vm.draft.enableDeepSave)
+                        .font(.caption)
+                    SettingHelpButton(text: t("到达深度节能电量时自动打开系统低电量模式；插电或开盖后会自动恢复原来的设置。", "Automatically enables macOS Low Power Mode at the Deep Save threshold and restores your original settings on lid open or AC."))
                 }
 
                 HStack {
-                    Toggle(t("低电量合盖开启深度节能", "Enable Deep Save on low battery"), isOn: $vm.draft.enableDeepSave)
+                    Toggle(t("低电量时主动休眠", "Active Sleep on Low Battery"), isOn: $vm.draft.enableActiveSleep)
                         .font(.caption)
-                    SettingHelpButton(text: t("在触发节能时自动切换为低电量模式并关闭 Power Nap；开盖或插电后自动还原原设置。", "Toggles Low Power Mode on and Power Nap off during Deep Save; restores original settings on lid open or AC."))
+                    SettingHelpButton(text: t("到达休眠电量后立即让电脑休眠；关闭后只解除防休眠，由 macOS 自己决定何时休眠。", "Puts the Mac to sleep immediately at the sleep threshold. When off, only releases keep-awake and lets macOS sleep on its own."))
                 }
+
                 HStack {
-                    Toggle(t("低电量合盖主动触发休眠", "Enable active sleep on low battery"), isOn: $vm.draft.enableActiveSleep)
+                    Toggle(t("合盖时自动锁屏", "Lock Screen on Lid Close"), isOn: $vm.lockOnLidClose)
                         .font(.caption)
-                    SettingHelpButton(text: t("关闭后达到低电量阈值仅解除防休眠，不主动执行 pmset sleepnow。", "When off, low battery only releases SleepDisabled without actively calling pmset sleepnow."))
+                    SettingHelpButton(text: t("合盖时自动锁屏（需保持 LidFox 菜单栏运行，立即生效）。接了外接显示器且开启「常亮」时，可防止别人看到桌面内容。", "Automatically locks the screen on lid close (requires LidFox menu bar running; takes effect immediately). Prevents external display privacy leaks."))
+                }
+
+                Divider()
+                    .padding(.vertical, 1)
+
+                Button {
+                    showAdvancedSettings.toggle()
+                } label: {
+                    HStack {
+                        Text(t("高级设置（一般无需修改）", "Advanced Settings"))
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Image(systemName: showAdvancedSettings ? "chevron.up" : "chevron.down")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                if showAdvancedSettings {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text(t("过热保护", "Thermal Guard")).font(.caption)
+                            SettingHelpButton(text: t("机身温度过高时自动暂停防休眠，等降温后再恢复，防止合盖闷热损伤硬件。默认「严重 (2)」即可。", "Pauses keep-awake if the Mac gets too hot and resumes once cooled. Default Serious (2) is recommended."))
+                            Spacer()
+                            Picker("", selection: $vm.draft.thermalThreshold) {
+                                Text(t("禁用", "Disabled")).tag(0)
+                                Text(t("轻度 (1)", "Fair (1)")).tag(1)
+                                Text(t("严重 (2)", "Serious (2)")).tag(2)
+                                Text(t("危急 (3)", "Critical (3)")).tag(3)
+                            }
+                            .labelsHidden()
+                            .font(.caption)
+                            .frame(width: 140)
+                        }
+
+                        numericSettingRow(
+                            "interval",
+                            title: t("巡检间隔 (秒)", "Check Interval (s)"),
+                            help: t("每隔几秒检查一次电量、合盖和温度状态。默认 5 秒最稳，一般不用改。", "How often (in seconds) LidFox checks battery, lid, and temperature. Default 5s works best."),
+                            value: $vm.draft.checkInterval, range: 1...60, step: 1
+                        )
+                        numericSettingRow(
+                            "grace",
+                            title: t("休眠宽限期 (秒)", "Sleep Grace (s)"),
+                            help: t("刚跌破休眠电量时先等几秒再确认一次，防止电量读数瞬时抖动导致误休眠。默认 10 秒，一般不用改。", "Seconds to wait and re-check before sleeping after hitting low battery, avoiding false triggers. Default 10s."),
+                            value: $vm.draft.sleepGraceSeconds, range: 0...600, step: 5
+                        )
+                    }
+                    .padding(.top, 2)
                 }
             }
-            .padding(8)
+            .padding(7)
             .background(
                 RoundedRectangle(cornerRadius: 10)
                     .fill(Color.primary.opacity(0.05))
@@ -825,15 +1056,20 @@ struct PopoverContentView: View {
             )
 
             HStack {
-                Button(t("重置", "Reset")) { vm.draft = vm.savedConfig }
+                Button(t("重置", "Reset")) { vm.resetDraft() }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                    .disabled(!vm.hasUnsavedChanges || vm.isBusy)
+                    .disabled((!vm.hasUnsavedChanges && vm.invalidFields.isEmpty) || vm.isBusy)
                 Spacer()
+                if !vm.invalidFields.isEmpty {
+                    Text(t("请输入有效整数", "Enter a valid integer"))
+                        .font(.caption2)
+                        .foregroundStyle(.red)
+                }
                 Button(t("保存并应用", "Save & Apply")) { vm.saveDraftConfig() }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
-                    .disabled(!vm.hasUnsavedChanges || vm.isBusy)
+                    .disabled(!vm.hasUnsavedChanges || !vm.invalidFields.isEmpty || vm.isBusy)
             }
         }
     }
@@ -904,33 +1140,38 @@ struct PopoverContentView: View {
     }
 
     private func badgeTitle(_ s: LidFoxExplainSnapshot) -> String {
-        if !vm.isDaemonRunning { return t("守护未运行", "Daemon Stopped") }
-        if s.paused { return t("已暂停", "Paused") }
-        switch s.decision {
-        case "KEEP_AWAKE": return s.deepSaveActual ? t("深度节能保活", "Deep Save") : t("保持运行", "Keep Awake")
+        switch vm.daemonState {
+        case .awaitingHeartbeat:
+            return t("等待守护心跳", "Waiting for heartbeat")
+        case .stale:
+            return t("守护心跳超时", "Heartbeat expired")
+        case .stopped:
+            return t("守护未运行", "Daemon Stopped")
+        case .unknown:
+            return vm.lastRefreshedAt == nil ? t("正在检查", "Checking") : t("状态未知", "Status Unknown")
+        case .running:
+            break
+        }
+        if vm.livePaused { return t("已暂停", "Paused") }
+        switch vm.liveDecision(for: s) {
+        case "KEEP_AWAKE": return vm.liveDeepSaveActive ? t("深度节能保活", "Deep Save") : t("保持运行", "Keep Awake")
         case "THERMAL_THROTTLE": return t("过热保护", "Thermal Guard")
         case "LOW_BATTERY_SLEEP": return t("低电量休眠", "Low Battery")
         default: return t("允许休眠", "Allow Sleep")
         }
     }
 
-    private func numericSettingRow(_ title: String, help: String, value: Binding<Int>, range: ClosedRange<Int>, step: Int) -> some View {
-        HStack {
-            Text(title)
-                .font(.caption)
-            SettingHelpButton(text: help)
-            Spacer()
-            TextField("", value: Binding(
-                get: { value.wrappedValue },
-                set: { value.wrappedValue = min(max($0, range.lowerBound), range.upperBound) }
-            ), format: .number)
-            .textFieldStyle(.roundedBorder)
-            .font(.caption.monospacedDigit())
-            .multilineTextAlignment(.trailing)
-            .frame(width: 54)
-            Stepper("", value: value, in: range, step: step)
-                .labelsHidden()
-        }
+    private func numericSettingRow(_ key: String, title: String, help: String, value: Binding<Int>, range: ClosedRange<Int>, step: Int) -> some View {
+        NumericInputRow(
+            fieldKey: key,
+            title: title,
+            help: help,
+            value: value,
+            range: range,
+            step: step,
+            invalidFields: $vm.invalidFields,
+            syncNonce: vm.syncNonce
+        )
     }
 
     private func thermalLabel(_ raw: String) -> String {
@@ -943,19 +1184,22 @@ struct PopoverContentView: View {
         }
     }
 
-    private func nextTransitionText(_ s: LidFoxExplainSnapshot) -> String {
-        if !zh { return s.nextTransition }
-        if s.paused { return "恢复守护后重新评估策略" }
-        if s.decision == "THERMAL_THROTTLE" { return "温度回落至安全范围后恢复保活" }
-        if s.powerSource == "Battery" && s.batteryPct <= s.lowBatteryThreshold {
-            return "插电或电量高于 \(s.lowBatteryThreshold)% 后恢复保活"
+    private func nextTransitionText(_ s: LidFoxExplainSnapshot, decision: String, paused: Bool, deepThreshold: Int, sleepThreshold: Int) -> String {
+        if paused {
+            return t("恢复守护后重新评估策略", "Resume to re-evaluate policy")
         }
-        if s.deepSaveEnabled && s.powerSource == "Battery" && s.batteryPct > s.deepSaveThreshold && s.deepSaveThreshold > s.lowBatteryThreshold {
-            return "合盖且电量 ≤ \(s.deepSaveThreshold)% 时开启深度节能"
+        if decision == "THERMAL_THROTTLE" {
+            return t("温度回落至安全范围后恢复保活", "Cool down to resume keep-awake")
+        }
+        if s.powerSource == "Battery" && s.batteryPct <= sleepThreshold {
+            return t("插电或电量高于 \(sleepThreshold)% 后恢复保活", "AC power or battery > \(sleepThreshold)% -> Keep awake")
+        }
+        if s.deepSaveEnabled && s.powerSource == "Battery" && s.batteryPct > deepThreshold && deepThreshold > sleepThreshold {
+            return t("合盖且电量 ≤ \(deepThreshold)% 时开启深度节能", "Battery <= \(deepThreshold)% (lid closed) -> Deep Save")
         }
         return s.activeSleepEnabled
-            ? "合盖且电量 ≤ \(s.lowBatteryThreshold)% 时主动休眠"
-            : "电量 ≤ \(s.lowBatteryThreshold)% 时解除防休眠（允许系统休眠）"
+            ? t("合盖且电量 ≤ \(sleepThreshold)% 时主动休眠", "Battery <= \(sleepThreshold)% (lid closed) -> Active Sleep")
+            : t("电量 ≤ \(sleepThreshold)% 时解除防休眠（允许系统休眠）", "Battery <= \(sleepThreshold)% -> Release sleep prevention")
     }
 
     private func doctorHeadline(_ doc: LidFoxDoctorReport) -> String {
@@ -996,10 +1240,14 @@ struct PopoverContentView: View {
     }
 
     private func badgeColor(_ s: LidFoxExplainSnapshot) -> Color {
-        if !vm.isDaemonRunning { return .red }
-        if s.paused { return .orange }
-        switch s.decision {
-        case "KEEP_AWAKE": return s.deepSaveActual ? .green : .blue
+        switch vm.daemonState {
+        case .stopped, .stale: return .red
+        case .unknown, .awaitingHeartbeat: return .orange
+        case .running: break
+        }
+        if vm.livePaused { return .orange }
+        switch vm.liveDecision(for: s) {
+        case "KEEP_AWAKE": return vm.liveDeepSaveActive ? .green : .blue
         case "THERMAL_THROTTLE": return .red
         default: return .purple
         }
@@ -1026,5 +1274,175 @@ struct SettingHelpButton: View {
                 .frame(width: 230, alignment: .leading)
                 .padding(10)
         }
+    }
+}
+
+struct NumericInputRow: View {
+    let fieldKey: String
+    let title: String
+    let help: String
+    @Binding var value: Int
+    let range: ClosedRange<Int>
+    let step: Int
+    @Binding var invalidFields: Set<String>
+    let syncNonce: Int
+
+    @State private var text: String
+    @FocusState private var isFocused: Bool
+
+    init(
+        fieldKey: String,
+        title: String,
+        help: String,
+        value: Binding<Int>,
+        range: ClosedRange<Int>,
+        step: Int,
+        invalidFields: Binding<Set<String>>,
+        syncNonce: Int
+    ) {
+        self.fieldKey = fieldKey
+        self.title = title
+        self.help = help
+        self._value = value
+        self.range = range
+        self.step = step
+        self._invalidFields = invalidFields
+        self.syncNonce = syncNonce
+        self._text = State(initialValue: "\(value.wrappedValue)")
+    }
+
+    private var isValidText: Bool {
+        NumericInputValidator.parseInteger(text, in: range) != nil
+    }
+
+    var body: some View {
+        HStack {
+            Text(title)
+                .font(.caption)
+            SettingHelpButton(text: help)
+            Spacer()
+            TextField("", text: Binding(
+                get: { text },
+                set: { raw in
+                    text = raw
+                    if let parsed = NumericInputValidator.parseInteger(raw, in: range) {
+                        invalidFields.remove(fieldKey)
+                        value = parsed
+                    } else {
+                        invalidFields.insert(fieldKey)
+                    }
+                }
+            ))
+            .textFieldStyle(.roundedBorder)
+            .font(.caption.monospacedDigit())
+            .multilineTextAlignment(.trailing)
+            .frame(width: 54)
+            .overlay(
+                RoundedRectangle(cornerRadius: 5)
+                    .stroke(!isValidText ? Color.red.opacity(0.85) : Color.clear, lineWidth: 1.5)
+            )
+            .focused($isFocused)
+            .onSubmit { commitText() }
+            .task(id: isFocused) {
+                if !isFocused { commitText() }
+            }
+            .task(id: value) {
+                if !isFocused {
+                    text = "\(value)"
+                    invalidFields.remove(fieldKey)
+                }
+            }
+            .task(id: syncNonce) {
+                isFocused = false
+                text = "\(value)"
+                invalidFields.remove(fieldKey)
+            }
+
+            Stepper("") {
+                isFocused = false
+                let next = min(value + step, range.upperBound)
+                value = next
+                text = "\(next)"
+                invalidFields.remove(fieldKey)
+            } onDecrement: {
+                isFocused = false
+                let next = max(value - step, range.lowerBound)
+                value = next
+                text = "\(next)"
+                invalidFields.remove(fieldKey)
+            }
+            .labelsHidden()
+        }
+    }
+
+    private func commitText() {
+        guard let parsed = NumericInputValidator.parseInteger(text, in: range) else {
+            invalidFields.insert(fieldKey)
+            return
+        }
+        value = parsed
+        text = "\(parsed)"
+        invalidFields.remove(fieldKey)
+    }
+}
+
+final class LidMonitor {
+    private var notifyPort: IONotificationPortRef?
+    private var notification: io_object_t = 0
+    private var rootDomain: io_service_t = 0
+    private var lastClosed: Bool?
+    private let onInitialState: (Bool) -> Void
+    private let onLidStateChanged: (Bool) -> Void
+
+    init(onInitialState: @escaping (Bool) -> Void, onLidStateChanged: @escaping (Bool) -> Void) {
+        self.onInitialState = onInitialState
+        self.onLidStateChanged = onLidStateChanged
+    }
+
+    func start() {
+        let svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
+        guard svc != 0 else { return }
+        rootDomain = svc
+        if let initial = Self.readClamshell(svc) {
+            lastClosed = initial
+            onInitialState(initial)
+        }
+
+        guard let port = IONotificationPortCreate(kIOMainPortDefault) else { return }
+        notifyPort = port
+        IONotificationPortSetDispatchQueue(port, DispatchQueue.main)
+
+        let refcon = Unmanaged.passUnretained(self).toOpaque()
+        IOServiceAddInterestNotification(
+            port,
+            svc,
+            kIOGeneralInterest,
+            { refcon, service, _, _ in
+                guard let refcon else { return }
+                let monitor = Unmanaged<LidMonitor>.fromOpaque(refcon).takeUnretainedValue()
+                monitor.handleInterest(service: service)
+            },
+            refcon,
+            &notification
+        )
+    }
+
+    private func handleInterest(service: io_service_t) {
+        guard let closed = Self.readClamshell(service) else { return }
+        if lastClosed != closed {
+            lastClosed = closed
+            onLidStateChanged(closed)
+        }
+    }
+
+    private static func readClamshell(_ service: io_service_t) -> Bool? {
+        IORegistryEntryCreateCFProperty(service, "AppleClamshellState" as CFString, kCFAllocatorDefault, 0)?
+            .takeRetainedValue() as? Bool
+    }
+
+    deinit {
+        if notification != 0 { IOObjectRelease(notification) }
+        if let port = notifyPort { IONotificationPortDestroy(port) }
+        if rootDomain != 0 { IOObjectRelease(rootDomain) }
     }
 }

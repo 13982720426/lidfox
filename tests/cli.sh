@@ -127,12 +127,34 @@ DEEP_SAVE_THRESHOLD=40
 DISPLAY_MODE=system
 CFG_STOP
 external_assertions(){ echo ""; }
+# A live PID without its own heartbeat is not a stopped process. At 45s
+# (30 + 3 * 5) the current process's heartbeat expires.
+check_heartbeat_detail() {
+  local result rc=0
+  printf '%s pid=%s interval=5\n' "$1" "$2" > "$heartbeat"
+  result=$(LIDFOX_TEST_CONFIG="$config_file" doctor_cmd --json) || rc=$?
+  [[ $rc == 1 && "$result" == *"\"daemonStatus\":\"$3\""* ]]
+}
+check_heartbeat_detail 995 999 AWAITING_HEARTBEAT
+check_heartbeat_detail 955 111 STALE
+# Interval > 60 in heartbeat must not be accepted as RUNNING
+printf '%s pid=111 interval=75\n' 995 > "$heartbeat"
+rc_int75=0
+out_int75=$(LIDFOX_TEST_CONFIG="$config_file" doctor_cmd --json) || rc_int75=$?
+[[ $rc_int75 == 1 && "$out_int75" == *'"daemon":"fail"'* ]]
 printf '%s pid=111 version=%s policy=battery_ok thermal=nominal config=ok interval=5 threshold=25 flag=1 display=off display_mode=system attempts=0 deep_enabled=1 deep_threshold=40 deep=active\n' 995 "$version" > "$heartbeat"
 out_doc=$(LIDFOX_TEST_CONFIG="$config_file" doctor_cmd --json)
 plutil -convert xml1 -o /dev/null - <<< "$out_doc"
 [[ "$out_doc" == *'"healthy":true'* && "$out_doc" == *'"status":"healthy"'* ]]
 [[ "$out_doc" == *'"daemon":"ok"'* ]]
 [[ "$out_doc" == *'"watchdog":"ok"'* ]]
+[[ "$out_doc" == *'"daemonStatus":"RUNNING"'* ]]
+
+# Disk changes must not replace values from the live heartbeat before reload.
+printf 'DISPLAY_MODE=lid-off\nLOW_BATTERY_THRESHOLD=30\nDEEP_SAVE_THRESHOLD=20\n' > "$tmp/new.conf"
+out_reload=$(LIDFOX_TEST_CONFIG="$tmp/new.conf" status --json)
+printf 'LOW_BATTERY_THRESHOLD=120\n' > "$tmp/bad.conf"
+out_invalid=$(LIDFOX_TEST_CONFIG="$tmp/bad.conf" status --json)
 
 launchctl(){ :; }
 set +e
@@ -142,11 +164,62 @@ out_status_stopped=$(LIDFOX_TEST_CONFIG="$config_file" status --json)
 st_rc=$?
 set -e
 [[ $doc_rc -eq 1 && $st_rc -eq 1 ]]
+[[ "$out_doc_fail" == *'"daemonStatus":"STOPPED"'* ]]
 [[ "$out_doc_fail" == *'"healthy":false'* && "$out_doc_fail" == *'"status":"unhealthy"'* ]]
 [[ "$out_status_stopped" == *'"policy":"unknown"'* && "$out_status_stopped" == *'"deepSave":"unknown"'* ]]
 [[ "$out_status_stopped" == *'"displayMode":"system"'* && "$out_status_stopped" == *'"lowBatteryThreshold":25'* && "$out_status_stopped" == *'"deepSaveThreshold":40'* ]]
 [[ "$out_status_stopped" == *'"policy":"battery_ok"'* && "$out_status_stopped" == *'"deepSave":"active"'* && "$out_status_stopped" == *'"heartbeatAge":5'* ]]
 out_stopped=$(LIDFOX_TEST_CONFIG="$config_file" LIDFOX_TEST_LID="Yes" LIDFOX_TEST_POWER="$p35" LIDFOX_TEST_THERMAL=0 LIDFOX_TEST_PAUSED=0 explain_cmd --json)
 [[ "$out_stopped" == *'"deepSaveActual":false'* ]]
+
+# 6. Structured JSON assertions for stopped status and configured vs effective thresholds
+cat > "$config_file" <<'CFG_THRESH'
+LOW_BATTERY_THRESHOLD=25
+DEEP_SAVE_THRESHOLD=20
+DISPLAY_MODE=system
+CFG_THRESH
+set +e
+out_thresh=$(LIDFOX_TEST_CONFIG="$config_file" status --json)
+thresh_rc=$?
+set -e
+[[ $thresh_rc -eq 1 ]]
+if command -v python3 >/dev/null 2>&1; then
+  PYTHONOPTIMIZE=0 python3 - "$out_doc" "$out_status_stopped" "$out_thresh" "$out_reload" "$out_invalid" <<'PY'
+import json, sys
+
+doc = json.loads(sys.argv[1])
+assert doc["healthy"] is True and doc["status"] == "healthy"
+assert doc["checks"]["daemon"] == "ok" and doc["checks"]["watchdog"] == "ok"
+
+stopped = json.loads(sys.argv[2])
+assert stopped["daemon"]["status"] == "STOPPED"
+assert stopped["policy"] == "unknown"
+assert stopped["deepSave"] == "unknown"
+assert stopped["configHealth"] == "unknown"
+assert stopped["configured"]["displayMode"] == "system"
+assert stopped["configured"]["lowBatteryThreshold"] == 25
+assert stopped["configured"]["deepSaveThreshold"] == 40
+assert stopped["lastReport"]["policy"] == "battery_ok"
+assert stopped["lastReport"]["deepSave"] == "active"
+assert stopped["lastReport"]["heartbeatAge"] == 5
+
+thresh = json.loads(sys.argv[3])
+assert thresh["configured"]["lowBatteryThreshold"] == 25
+assert thresh["configured"]["deepSaveThreshold"] == 20
+assert thresh["effective"]["lowBatteryThreshold"] == 25
+assert thresh["effective"]["deepSaveThreshold"] == 25
+assert thresh["effective"]["source"] == "calculated"
+
+reload, invalid = map(json.loads, sys.argv[4:6])
+assert reload["configured"]["displayMode"] == "lid-off"
+assert reload["configured"]["deepSaveThreshold"] == 20
+assert invalid["configured"]["configHealth"] == "invalid"
+for report in (reload, invalid):
+    assert report["effective"] == dict(source="daemon", displayMode="system",
+                                       deepSaveThreshold=40, lowBatteryThreshold=25)
+PY
+else
+  echo "SKIP structured JSON assertions: python3 unavailable" >&2
+fi
 
 echo "PASS cli status/explain/doctor tests"

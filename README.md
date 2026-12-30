@@ -7,7 +7,7 @@ LidFox keeps a MacBook running with the lid closed for unattended remote access.
 
 [简体中文](README.zh-CN.md) · [Quick start](#quick-start) · [Compatibility](COMPATIBILITY.md) · [Default configuration](config/config.conf) · [Security and recovery](SECURITY.md)
 
-> **v1.4.0 · CLI Daemon + Menu Bar UI Preview + Read-Only MCP Preview.** LidFox runs as root and changes system-wide sleep settings. Keep the Mac ventilated. Pause LidFox and verify that the Mac can sleep before packing it away. Sleep disconnects remote sessions, and plugging in power may not wake the Mac.
+> **v1.4.1 · CLI Daemon + Menu Bar UI Preview + Read-Only MCP Preview.** LidFox runs as root and changes system-wide sleep settings. Keep the Mac ventilated. Pause LidFox and verify that the Mac can sleep before packing it away. Sleep disconnects remote sessions, and plugging in power may not wake the Mac.
 >
 > - **Shipped**: Clamshell keep-awake, two-stage Deep Save + active sleep, thermal protection, independent Watchdog, `DISPLAY_MODE` (`always-on` / `system` / `lid-off`), and structured CLI (`status --json`, `explain`, `doctor`).
 > - **Preview**: Bilingual SwiftUI menu bar app (`lidfox menu` / `LidFox.app`) and read-only stdio MCP server (`lidfox mcp`).
@@ -63,11 +63,11 @@ The commands below reuse `fox` from the previous step. Set it again if you open 
 | Pause | Run `sudo "$fox" pause`. After a check cycle, use `"$fox" status` to verify `Pause requested` and `SleepDisabled=0`. |
 | Resume | Run `sudo "$fox" resume`. The next cycle reevaluates power, battery and thermal pressure. |
 | Change thresholds | As administrator, edit `config.conf` beside the installed executable. Run `"$fox" validate` and check `"$fox" status` to see what was loaded. |
-| Display & diagnostics (`v1.4.0`) | Run `"$fox" status --json`, `"$fox" explain`, `"$fox" doctor`, `"$fox" display mode`, `"$fox" display off`, `"$fox" display wake`, `"$fox" menu` (SwiftUI menu bar preview), or `"$fox" mcp` (read-only stdio MCP preview). Set `DISPLAY_MODE` in `config.conf`: `always-on` keeps displays awake; `system` lets macOS sleep displays; `lid-off` keeps displays awake while open and releases the display assertion on lid close (releasing does not force the display off immediately). |
+| Display & diagnostics (`v1.4+`) | Run `"$fox" status --json`, `"$fox" explain`, `"$fox" doctor`, `"$fox" display mode`, `"$fox" display off`, `"$fox" display wake`, `"$fox" menu` (SwiftUI menu bar preview), or `"$fox" mcp` (read-only stdio MCP preview). Set `DISPLAY_MODE` in `config.conf`: `always-on` keeps displays awake (recommended for headless remote desktop); `system` lets macOS sleep displays; `lid-off` keeps displays awake while open and releases the display assertion on lid close (releasing does not force the display off immediately). |
 
 Configuration reloads automatically. `validate` checks the format and values; it does not apply changes. If `status` shows `config=invalid`, check for duplicate keys, unknown fields and out-of-range values.
 
-Pausing does not stop the services. While paused, v1.3.0 still corrects external changes from `SleepDisabled=1` to `0`, and the Watchdog skips recovery.
+Pausing does not stop the services. While paused, the daemon still corrects external changes from `SleepDisabled=1` to `0`, and the Watchdog skips recovery.
 
 ## Two battery thresholds
 
@@ -78,7 +78,7 @@ DEEP_SAVE_THRESHOLD=40
 LOW_BATTERY_THRESHOLD=20
 ```
 
-At **40%**, LidFox turns on Low Power Mode and turns off Power Nap while keeping the Mac awake unless another protection applies. At **20%**, it releases sleep prevention and rechecks before requesting sleep. Setting the saving threshold to 10 and the sleep threshold to 20 still starts saving at 20%. v1.3.0 has no battery hysteresis.
+At **40%**, LidFox turns on Low Power Mode and turns off Power Nap while keeping the Mac awake unless another protection applies. At **20%**, it releases sleep prevention and rechecks before requesting sleep. Setting the saving threshold to 10 and the sleep threshold to 20 still starts saving at 20%. The daemon currently uses direct threshold comparisons without battery hysteresis.
 
 `ENABLE_ACTIVE_SLEEP=0` disables explicit sleep requests only. Low battery still releases sleep prevention. `ENABLE_DEEP_SAVE=0` disables battery profile changes only. Manual changes to `lowpowermode` or `powernap` during Deep Save may be overwritten by policy checks or restoration.
 
