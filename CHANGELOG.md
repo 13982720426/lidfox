@@ -2,6 +2,10 @@
 
 All notable changes to LidFox are documented in this file.
 
+## [Unreleased]
+
+- Add best-effort AC plug wake boost (`WAKE_ON_AC_PLUG=1` + `lidfox-wake`) to assert user activity immediately when macOS triggers a brief wake notification on charger plug-in.
+
 ## [1.6.0] - 2027-01-01
 
 - Add a shared CLI and menu keep-awake timer with automatic policy restoration, single-prompt timed sessions, and battery and thermal safeguards.

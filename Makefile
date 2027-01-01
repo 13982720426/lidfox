@@ -3,7 +3,7 @@ SWIFT_TARGET := $(ARCH)-apple-macos13.0
 SWIFTC := swiftc -O -target $(SWIFT_TARGET)
 
 .PHONY: all test
-all: build/thermal-check build/display-monitor build/lidfox-core build/lidfox-ctl build/lidfox-sched build/lidfox-power build/lidfox-mcp build/LidFox.app/Contents/MacOS/LidFox
+all: build/thermal-check build/display-monitor build/lidfox-core build/lidfox-ctl build/lidfox-sched build/lidfox-power build/lidfox-mcp build/lidfox-wake build/LidFox.app/Contents/MacOS/LidFox
 
 build/thermal-check: src/ThermalCheck.swift
 	@mkdir -p build
@@ -28,6 +28,10 @@ build/lidfox-power: src/LidFoxPower.swift
 build/lidfox-mcp: src/LidFoxMCP.swift
 	@mkdir -p build
 	$(SWIFTC) $< -o $@
+
+build/lidfox-wake: src/PowerWakeWatcher.swift
+	@mkdir -p build
+	$(SWIFTC) $< -o $@ -framework IOKit
 
 build/LidFox.app/Contents/MacOS/LidFox: src/LidFoxApp.swift src/LidLockStateMachine.swift config/LidFoxApp-Info.plist config/AppIcon.icns
 	@mkdir -p build/LidFox.app/Contents/MacOS build/LidFox.app/Contents/Resources
@@ -55,4 +59,5 @@ test: all
 	/bin/bash tests/control_plane.sh
 	/bin/bash tests/scheduler.sh
 	/bin/bash tests/power_v16.sh
+	./build/lidfox-wake --self-test
 	/bin/bash tests/mcp_and_ui.sh

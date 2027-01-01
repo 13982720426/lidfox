@@ -28,7 +28,7 @@ defaults(){
   DISPLAY_MODE=always-on effective_deep=20 ENABLE_DEEP_SAVE=1 DEEP_SAVE_THRESHOLD=20 LOW_BATTERY_THRESHOLD=20 BATTERY_HYSTERESIS=2 ENABLE_ACTIVE_SLEEP=1 SLEEP_GRACE_SECONDS=10
   WAKE_RECHECK_COOLDOWN=30 CHECK_INTERVAL=5 THERMAL_THRESHOLD=2
   THERMAL_RESUME_THRESHOLD=1 LOG_MAX_BYTES=1048576 LOG_KEEP_FILES=5 TRIGGER_PROCESSES=''
-  SCHEDULE_MODE=off SCHEDULE_START=23:00 SCHEDULE_END=07:00
+  SCHEDULE_MODE=off SCHEDULE_START=23:00 SCHEDULE_END=07:00 WAKE_ON_AC_PLUG=1
 }
 defaults
 
@@ -90,7 +90,7 @@ parse_config() (
     case "$key" in
       LOW_BATTERY_THRESHOLD|DEEP_SAVE_THRESHOLD) min=0 max=100 ;;
       BATTERY_HYSTERESIS) min=0 max=10 ;;
-      ENABLE_ACTIVE_SLEEP|ENABLE_DEEP_SAVE) min=0 max=1 ;;
+      ENABLE_ACTIVE_SLEEP|ENABLE_DEEP_SAVE|WAKE_ON_AC_PLUG) min=0 max=1 ;;
       SLEEP_GRACE_SECONDS) min=0 max=600 ;;
       WAKE_RECHECK_COOLDOWN) min=5 max=600 ;;
       CHECK_INTERVAL) min=1 max=60 ;;
@@ -103,7 +103,7 @@ parse_config() (
     printf -v "$key" '%d' "$val"
   done <<< "$1"
   (( THERMAL_THRESHOLD == 0 || THERMAL_RESUME_THRESHOLD < THERMAL_THRESHOLD )) || exit 1
-  printf '%s\n%s\n' "$LOW_BATTERY_THRESHOLD $DEEP_SAVE_THRESHOLD $BATTERY_HYSTERESIS $ENABLE_ACTIVE_SLEEP $SLEEP_GRACE_SECONDS $WAKE_RECHECK_COOLDOWN $CHECK_INTERVAL $THERMAL_THRESHOLD $THERMAL_RESUME_THRESHOLD $LOG_MAX_BYTES $LOG_KEEP_FILES $ENABLE_DEEP_SAVE $DISPLAY_MODE $SCHEDULE_MODE $SCHEDULE_START $SCHEDULE_END" "$TRIGGER_PROCESSES"
+  printf '%s\n%s\n' "$LOW_BATTERY_THRESHOLD $DEEP_SAVE_THRESHOLD $BATTERY_HYSTERESIS $ENABLE_ACTIVE_SLEEP $SLEEP_GRACE_SECONDS $WAKE_RECHECK_COOLDOWN $CHECK_INTERVAL $THERMAL_THRESHOLD $THERMAL_RESUME_THRESHOLD $LOG_MAX_BYTES $LOG_KEEP_FILES $ENABLE_DEEP_SAVE $DISPLAY_MODE $SCHEDULE_MODE $SCHEDULE_START $SCHEDULE_END $WAKE_ON_AC_PLUG" "$TRIGGER_PROCESSES"
 )
 
 load_config(){
@@ -114,7 +114,7 @@ load_config(){
     if parsed=$(parse_config "$content"); then
       local prev_low=$LOW_BATTERY_THRESHOLD prev_deep=$effective_deep prev_hyst=$BATTERY_HYSTERESIS
       {
-        read -r LOW_BATTERY_THRESHOLD DEEP_SAVE_THRESHOLD BATTERY_HYSTERESIS ENABLE_ACTIVE_SLEEP SLEEP_GRACE_SECONDS WAKE_RECHECK_COOLDOWN CHECK_INTERVAL THERMAL_THRESHOLD THERMAL_RESUME_THRESHOLD LOG_MAX_BYTES LOG_KEEP_FILES ENABLE_DEEP_SAVE DISPLAY_MODE SCHEDULE_MODE SCHEDULE_START SCHEDULE_END
+        read -r LOW_BATTERY_THRESHOLD DEEP_SAVE_THRESHOLD BATTERY_HYSTERESIS ENABLE_ACTIVE_SLEEP SLEEP_GRACE_SECONDS WAKE_RECHECK_COOLDOWN CHECK_INTERVAL THERMAL_THRESHOLD THERMAL_RESUME_THRESHOLD LOG_MAX_BYTES LOG_KEEP_FILES ENABLE_DEEP_SAVE DISPLAY_MODE SCHEDULE_MODE SCHEDULE_START SCHEDULE_END WAKE_ON_AC_PLUG
         IFS= read -r TRIGGER_PROCESSES || TRIGGER_PROCESSES=''
       } <<< "$parsed"
       effective_deep=$((DEEP_SAVE_THRESHOLD > LOW_BATTERY_THRESHOLD ? DEEP_SAVE_THRESHOLD : LOW_BATTERY_THRESHOLD))
@@ -236,6 +236,34 @@ stop_display() {
     wait "$display_pid" 2>/dev/null
     display_pid=''
     record "INFO" "display request released"
+  fi
+}
+wake_pid=''
+stop_wake_watcher() {
+  rm -f "$base/wake-on-ac.enabled"
+  if [[ -n "$wake_pid" ]]; then
+    kill "$wake_pid" 2>/dev/null || :
+    wait "$wake_pid" 2>/dev/null || :
+    wake_pid=''
+  fi
+}
+manage_wake_watcher() {
+  if (( WAKE_ON_AC_PLUG && !paused && !travel && !thermal_throttled )); then
+    [[ -f "$base/wake-on-ac.enabled" ]] || touch "$base/wake-on-ac.enabled" 2>/dev/null || :
+  else
+    rm -f "$base/wake-on-ac.enabled" 2>/dev/null || :
+  fi
+  if [[ "${running:-0}" == 1 ]]; then
+    if ((WAKE_ON_AC_PLUG)) && [[ -x "$base/lidfox-wake" ]]; then
+      if [[ -z "$wake_pid" ]] || ! kill -0 "$wake_pid" 2>/dev/null; then
+        "$base/lidfox-wake" --watch "$base/wake-on-ac.enabled" >> "$log" 2>&1 &
+        wake_pid=$!
+      fi
+    elif [[ -n "$wake_pid" ]]; then
+      kill "$wake_pid" 2>/dev/null || :
+      wait "$wake_pid" 2>/dev/null || :
+      wake_pid=''
+    fi
   fi
 }
 clock(){ date +%s; }
@@ -710,6 +738,7 @@ tick(){
   fi
   sync_deep
   manage_display
+  manage_wake_watcher
   track_segment
   sync_flag
   if [[ -f "$base/timer.guard" && "$actual" == 0 && "$deep" == off ]] && ((override_now==0)); then
@@ -1100,14 +1129,14 @@ main(){
      [[ "$original" == 0 || "$original" == 1 ]] && setflag "$original" || return 1
      rm -rf "$base/LidFox.app" /Applications/LidFox.app
      if [[ -L /usr/local/bin/lidfox && "$(readlink /usr/local/bin/lidfox)" == "$base/lidfox" ]]; then rm -f /usr/local/bin/lidfox; fi
-     rm -f "$base"/hold.* "$base/timer.guard" "$base/timer" "$base/disable-load" "$base/watchdog.heartbeat" "$base/watchdog.heartbeat.new" "$base/original" "$base/deep.original.new" "$plist" /Library/LaunchDaemons/org.lidfox.watchdog.plist "$base/paused" "$base/travel" "$base/config.conf" "$base/config.default.conf" "$base/lidfox-report.py" "$base/thermal-check" "$base/lidfox-core" "$base/lidfox-ctl" "$base/lidfox-sched" "$base/lidfox-power" "$base/lidfox-mcp" "$base/lidfox-menu" "$base/.DS_Store" "$heartbeat" "$heartbeat.new" "$base/lidfox" "$base/lidfox-watchdog" || return 1
+     rm -f "$base"/hold.* "$base/wake-on-ac.enabled" "$base/lidfox-wake" "$base/timer.guard" "$base/timer" "$base/disable-load" "$base/watchdog.heartbeat" "$base/watchdog.heartbeat.new" "$base/original" "$base/deep.original.new" "$plist" /Library/LaunchDaemons/org.lidfox.watchdog.plist "$base/paused" "$base/travel" "$base/config.conf" "$base/config.default.conf" "$base/lidfox-report.py" "$base/thermal-check" "$base/lidfox-core" "$base/lidfox-ctl" "$base/lidfox-sched" "$base/lidfox-power" "$base/lidfox-mcp" "$base/lidfox-menu" "$base/.DS_Store" "$heartbeat" "$heartbeat.new" "$base/lidfox" "$base/lidfox-watchdog" || return 1
      rmdir "$base"
      pkgutil --forget org.lidfox.pkg >/dev/null 2>&1 || : ;;
    run)
      running=1
      init_state
      trap 'exit 0' TERM INT
-     trap 'finish_segment stopped "$last_loop" "$last_pct"; stop_display; restore_profile' EXIT
+     trap 'finish_segment stopped "$last_loop" "$last_pct"; stop_display; stop_wake_watcher; restore_profile' EXIT
      record INFO "LidFox v$version started"
      while :; do
        tick

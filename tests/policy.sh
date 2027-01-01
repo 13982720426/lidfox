@@ -306,4 +306,20 @@ LIDFOX_TEST_HHMM=22:30 step 135
 check "$flag/$paused" '0/1'
 unset LIDFOX_TEST_HHMM
 
+# WAKE_ON_AC_PLUG validation and wake-on-ac.enabled flag management
+if parse_config 'WAKE_ON_AC_PLUG=2' >/dev/null 2>&1; then
+  echo "FAIL: invalid WAKE_ON_AC_PLUG=2 should fail" >&2; exit 1
+fi
+reset; p=85
+printf 'WAKE_ON_AC_PLUG=1\n' > "$config_file"
+step 140
+[[ -f "$base/wake-on-ac.enabled" ]] || { echo "FAIL: wake-on-ac.enabled should exist when active" >&2; exit 1; }
+touch "$base/paused"
+step 145
+[[ ! -f "$base/wake-on-ac.enabled" ]] || { echo "FAIL: wake-on-ac.enabled must be removed when paused" >&2; exit 1; }
+rm -f "$base/paused"
+printf 'WAKE_ON_AC_PLUG=0\n' > "$config_file"
+step 150
+[[ ! -f "$base/wake-on-ac.enabled" ]] || { echo "FAIL: wake-on-ac.enabled must be removed when disabled" >&2; exit 1; }
+
 echo "PASS $count checks + invalid config, segment and rotation tests"

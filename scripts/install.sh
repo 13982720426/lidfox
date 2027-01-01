@@ -18,7 +18,7 @@ expected=$(./src/lidfox version)
 for candidate in /Library/LaunchDaemons/*[Ll]id[Gg]uard*.plist; do
   [[ ! -e "$candidate" ]] || { echo "Conflicting daemon: $candidate" >&2; exit 1; }
 done
-swift_bins=(thermal-check lidfox-core lidfox-ctl lidfox-sched lidfox-power lidfox-mcp)
+swift_bins=(thermal-check lidfox-core lidfox-ctl lidfox-sched lidfox-power lidfox-mcp lidfox-wake)
 for b in "${swift_bins[@]}"; do
   [[ -x "build/$b" ]] || { echo "Run make test first (missing build/$b)" >&2; exit 1; }
 done

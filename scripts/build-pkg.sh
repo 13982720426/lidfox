@@ -14,7 +14,7 @@ mkdir -p "$root/Applications" "$root/Library/PrivilegedHelperTools/org.lidfox.da
 
 [[ -x build/LidFox.app/Contents/MacOS/LidFox ]] || { echo "Run make test first" >&2; exit 1; }
 cp -R build/LidFox.app "$root/Applications/LidFox.app"
-install -m 755 src/lidfox src/lidfox-watchdog build/thermal-check build/lidfox-core build/lidfox-ctl build/lidfox-sched build/lidfox-power build/lidfox-mcp "$root/Library/PrivilegedHelperTools/org.lidfox.daemon/"
+install -m 755 src/lidfox src/lidfox-watchdog build/thermal-check build/lidfox-core build/lidfox-ctl build/lidfox-sched build/lidfox-power build/lidfox-mcp build/lidfox-wake "$root/Library/PrivilegedHelperTools/org.lidfox.daemon/"
 install -m 644 tools/lidfox-report.py "$root/Library/PrivilegedHelperTools/org.lidfox.daemon/lidfox-report.py"
 install -m 644 config/config.conf "$root/Library/PrivilegedHelperTools/org.lidfox.daemon/config.default.conf"
 install -m 644 config/org.lidfox.daemon.plist "$root/Library/LaunchDaemons/org.lidfox.daemon.plist"

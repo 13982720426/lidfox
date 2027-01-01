@@ -143,6 +143,7 @@ struct EditableConfig: Codable, Equatable {
     var scheduleMode: String = "off"
     var scheduleStart: String = "23:00"
     var scheduleEnd: String = "07:00"
+    var wakeOnAcPlug: Bool = true
 }
 
 struct SavedProfile: Codable, Identifiable, Equatable {
@@ -784,7 +785,8 @@ final class LidFoxViewModel: ObservableObject {
             ("TRIGGER_PROCESSES", sanitizedTriggers),
             ("SCHEDULE_MODE", normalizedCfg.scheduleMode),
             ("SCHEDULE_START", normalizedCfg.scheduleStart),
-            ("SCHEDULE_END", normalizedCfg.scheduleEnd)
+            ("SCHEDULE_END", normalizedCfg.scheduleEnd),
+            ("WAKE_ON_AC_PLUG", normalizedCfg.wakeOnAcPlug ? "1" : "0")
         ]
         runAdminShell(Self.atomicConfigScript(configPath: configPath, cliPath: cliPath, updates: updates), label: "配置已保存并生效") {
             self.draft = normalizedCfg
@@ -1050,6 +1052,7 @@ final class LidFoxViewModel: ObservableObject {
             case "SCHEDULE_MODE": cfg.scheduleMode = v
             case "SCHEDULE_START": cfg.scheduleStart = v
             case "SCHEDULE_END": cfg.scheduleEnd = v
+            case "WAKE_ON_AC_PLUG": cfg.wakeOnAcPlug = (v == "1")
             default: break
             }
         }
@@ -1769,6 +1772,15 @@ struct PopoverContentView: View {
                                     Spacer()
                                 }
                             }
+                        }
+
+                        HStack {
+                            Toggle(t("低电量休眠后插电尝试唤醒联网", "Try Wake on AC Plug After Sleep"), isOn: $vm.draft.wakeOnAcPlug)
+                                .font(.caption)
+                            SettingHelpButton(text: t(
+                                "低电量休眠后插上电源时，若系统触发短暂唤醒通知，立即注入用户活动断言以保持联网。受 macOS 合盖策略限制，尽力尝试，不保证所有机型必醒。",
+                                "When plugged into AC after low-battery sleep, asserts user activity if macOS triggers a brief wake notification. Best-effort; macOS lid-closed rules may still keep the Mac asleep."
+                            ))
                         }
 
                         HStack(spacing: 8) {

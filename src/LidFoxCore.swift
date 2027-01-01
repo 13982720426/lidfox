@@ -94,6 +94,8 @@ struct LidFoxConfig: Codable {
             case "ENABLE_DEEP_SAVE":
                 guard (0...1).contains(val) else { return nil }
                 cfg.enableDeepSave = val
+            case "WAKE_ON_AC_PLUG":
+                guard (0...1).contains(val) else { return nil }
             case "SLEEP_GRACE_SECONDS":
                 guard (0...600).contains(val) else { return nil }
                 cfg.sleepGraceSeconds = val
