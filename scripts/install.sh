@@ -107,7 +107,7 @@ grep -Eq '^[01]$' "$backup/current" || exit 1
 trap rollback EXIT
 stop_service
 if [[ ! -f "$base/original" ]]; then install -m 600 "$backup/current" "$base/original"; fi
-install -o root -g wheel -m 755 src/lidfox src/lidfox-watchdog build/thermal-check build/lidfox-core build/lidfox-ctl build/lidfox-sched build/lidfox-power build/lidfox-mcp "$base/"
+install -o root -g wheel -m 755 src/lidfox src/lidfox-watchdog "${swift_bins[@]/#/build/}" "$base/"
 install -o root -g wheel -m 644 tools/lidfox-report.py "$base/lidfox-report.py"
 rm -rf "$base/LidFox.app"
 if ((!cli_only)); then
