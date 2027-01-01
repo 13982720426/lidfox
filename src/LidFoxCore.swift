@@ -55,6 +55,29 @@ struct LidFoxConfig: Codable {
                 continue
             }
 
+            if key == "SCHEDULE_MODE" {
+                guard ["off", "quiet-hours", "work-hours"].contains(valStr) else { return nil }
+                continue
+            }
+
+            if key == "SCHEDULE_START" || key == "SCHEDULE_END" {
+                let comps = valStr.split(separator: ":")
+                guard comps.count == 2, comps[0].count == 2, comps[1].count == 2,
+                      let hh = Int(comps[0]), let mm = Int(comps[1]),
+                      (0...23).contains(hh), (0...59).contains(mm) else { return nil }
+                continue
+            }
+
+            if key == "TRIGGER_PROCESSES" {
+                let items = valStr.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+                guard items.count <= 20 else { return nil }
+                let forbidden = CharacterSet.controlCharacters.union(CharacterSet(charactersIn: ";|&$`<>()[]{}!\\'\"#="))
+                for item in items {
+                    guard item.count <= 64, item.unicodeScalars.allSatisfy({ !forbidden.contains($0) }) else { return nil }
+                }
+                continue
+            }
+
             guard valStr.count >= 1, valStr.count <= 10, valStr.allSatisfy({ $0.isASCII && $0.isNumber }),
                   let val = Int(valStr) else { return nil }
 

@@ -7,6 +7,7 @@ base=/Library/PrivilegedHelperTools/$label
 plist=/Library/LaunchDaemons/$label.plist
 config_file="$base/config.conf"
 log=/var/log/lidfox.log
+load_log=/var/log/lidfox-load.log
 battery_log=/var/log/lidfox-battery.log
 real_source="${BASH_SOURCE[0]}"
 while [[ -L "$real_source" ]]; do
@@ -16,7 +17,7 @@ while [[ -L "$real_source" ]]; do
 done
 script_dir="$(cd "$(dirname "$real_source")" && pwd)"
 
-version=1.5.0
+version=1.6.0
 # 源码目录只允许只读命令，避免误启动第二个守护程序。
 heartbeat="$base/heartbeat"
 config_seen=0
@@ -26,7 +27,8 @@ deep_save_latched=0
 defaults(){
   DISPLAY_MODE=always-on effective_deep=20 ENABLE_DEEP_SAVE=1 DEEP_SAVE_THRESHOLD=20 LOW_BATTERY_THRESHOLD=20 BATTERY_HYSTERESIS=2 ENABLE_ACTIVE_SLEEP=1 SLEEP_GRACE_SECONDS=10
   WAKE_RECHECK_COOLDOWN=30 CHECK_INTERVAL=5 THERMAL_THRESHOLD=2
-  THERMAL_RESUME_THRESHOLD=1 LOG_MAX_BYTES=1048576 LOG_KEEP_FILES=5
+  THERMAL_RESUME_THRESHOLD=1 LOG_MAX_BYTES=1048576 LOG_KEEP_FILES=5 TRIGGER_PROCESSES=''
+  SCHEDULE_MODE=off SCHEDULE_START=23:00 SCHEDULE_END=07:00
 }
 defaults
 
@@ -41,6 +43,43 @@ parse_config() (
       [[ "$keys" != *" DISPLAY_MODE "* ]] || exit 1
       keys="${keys}DISPLAY_MODE "
       DISPLAY_MODE=${BASH_REMATCH[1]}
+      continue
+    fi
+    if [[ "$line" =~ ^[[:space:]]*SCHEDULE_MODE[[:space:]]*=[[:space:]]*(off|quiet-hours|work-hours)[[:space:]]*$ ]]; then
+      [[ "$keys" != *" SCHEDULE_MODE "* ]] || exit 1
+      keys="${keys}SCHEDULE_MODE "
+      SCHEDULE_MODE=${BASH_REMATCH[1]}
+      continue
+    fi
+    if [[ "$line" =~ ^[[:space:]]*(SCHEDULE_START|SCHEDULE_END)[[:space:]]*=[[:space:]]*([0-9]{2}):([0-9]{2})[[:space:]]*$ ]]; then
+      local skey=${BASH_REMATCH[1]} sh=$((10#${BASH_REMATCH[2]})) sm=$((10#${BASH_REMATCH[3]}))
+      [[ "$keys" != *" $skey "* ]] || exit 1
+      (( sh >= 0 && sh <= 23 && sm >= 0 && sm <= 59 )) || exit 1
+      keys="$keys$skey "
+      printf -v "$skey" '%02d:%02d' "$sh" "$sm"
+      continue
+    fi
+    if [[ "$line" =~ ^[[:space:]]*TRIGGER_PROCESSES[[:space:]]*=[[:space:]]*(.*)$ ]]; then
+      [[ "$keys" != *" TRIGGER_PROCESSES "* ]] || exit 1
+      keys="${keys}TRIGGER_PROCESSES "
+      local raw_tp="${BASH_REMATCH[1]}" trimmed_tp='' item count=0
+      raw_tp="${raw_tp#"${raw_tp%%[![:space:]]*}"}"
+      raw_tp="${raw_tp%"${raw_tp##*[![:space:]]}"}"
+      if [[ -n "$raw_tp" ]]; then
+        IFS=',' read -r -a tp_arr <<< "$raw_tp"
+        for item in "${tp_arr[@]}"; do
+          item="${item#"${item%%[![:space:]]*}"}"
+          item="${item%"${item##*[![:space:]]}"}"
+          [[ -n "$item" ]] || continue
+          (( ${#item} <= 64 )) || exit 1
+          case "$item" in
+            *[[:cntrl:]\;\|\&\$\`\<\>\(\)\{\}\[\]\!\"\'\\#=]*) exit 1 ;;
+          esac
+          ((++count <= 20)) || exit 1
+          trimmed_tp+="${trimmed_tp:+,}$item"
+        done
+      fi
+      TRIGGER_PROCESSES="$trimmed_tp"
       continue
     fi
     [[ "$line" =~ ^[[:space:]]*([A-Z_]+)[[:space:]]*=[[:space:]]*([0-9]{1,10})[[:space:]]*$ ]] || exit 1
@@ -64,7 +103,7 @@ parse_config() (
     printf -v "$key" '%d' "$val"
   done <<< "$1"
   (( THERMAL_THRESHOLD == 0 || THERMAL_RESUME_THRESHOLD < THERMAL_THRESHOLD )) || exit 1
-  echo "$LOW_BATTERY_THRESHOLD $DEEP_SAVE_THRESHOLD $BATTERY_HYSTERESIS $ENABLE_ACTIVE_SLEEP $SLEEP_GRACE_SECONDS $WAKE_RECHECK_COOLDOWN $CHECK_INTERVAL $THERMAL_THRESHOLD $THERMAL_RESUME_THRESHOLD $LOG_MAX_BYTES $LOG_KEEP_FILES $ENABLE_DEEP_SAVE $DISPLAY_MODE"
+  printf '%s\n%s\n' "$LOW_BATTERY_THRESHOLD $DEEP_SAVE_THRESHOLD $BATTERY_HYSTERESIS $ENABLE_ACTIVE_SLEEP $SLEEP_GRACE_SECONDS $WAKE_RECHECK_COOLDOWN $CHECK_INTERVAL $THERMAL_THRESHOLD $THERMAL_RESUME_THRESHOLD $LOG_MAX_BYTES $LOG_KEEP_FILES $ENABLE_DEEP_SAVE $DISPLAY_MODE $SCHEDULE_MODE $SCHEDULE_START $SCHEDULE_END" "$TRIGGER_PROCESSES"
 )
 
 load_config(){
@@ -74,7 +113,10 @@ load_config(){
     config_seen=1 config_text="$content"
     if parsed=$(parse_config "$content"); then
       local prev_low=$LOW_BATTERY_THRESHOLD prev_deep=$effective_deep prev_hyst=$BATTERY_HYSTERESIS
-      read -r LOW_BATTERY_THRESHOLD DEEP_SAVE_THRESHOLD BATTERY_HYSTERESIS ENABLE_ACTIVE_SLEEP SLEEP_GRACE_SECONDS WAKE_RECHECK_COOLDOWN CHECK_INTERVAL THERMAL_THRESHOLD THERMAL_RESUME_THRESHOLD LOG_MAX_BYTES LOG_KEEP_FILES ENABLE_DEEP_SAVE DISPLAY_MODE <<< "$parsed"
+      {
+        read -r LOW_BATTERY_THRESHOLD DEEP_SAVE_THRESHOLD BATTERY_HYSTERESIS ENABLE_ACTIVE_SLEEP SLEEP_GRACE_SECONDS WAKE_RECHECK_COOLDOWN CHECK_INTERVAL THERMAL_THRESHOLD THERMAL_RESUME_THRESHOLD LOG_MAX_BYTES LOG_KEEP_FILES ENABLE_DEEP_SAVE DISPLAY_MODE SCHEDULE_MODE SCHEDULE_START SCHEDULE_END
+        IFS= read -r TRIGGER_PROCESSES || TRIGGER_PROCESSES=''
+      } <<< "$parsed"
       effective_deep=$((DEEP_SAVE_THRESHOLD > LOW_BATTERY_THRESHOLD ? DEEP_SAVE_THRESHOLD : LOW_BATTERY_THRESHOLD))
       if ((LOW_BATTERY_THRESHOLD != prev_low || effective_deep != prev_deep || BATTERY_HYSTERESIS != prev_hyst)); then
         low_batt_latched=0
@@ -201,6 +243,130 @@ wake_stamp(){ sysctl -n kern.waketime 2>/dev/null; }
 readpower(){ parse_power "$(pmset -g batt)"; }
 is_paused(){ [[ -f "$base/paused" ]]; }
 is_travel(){ [[ -f "$base/travel" ]]; }
+# 暂时覆盖暂停，不改写长期配置。时间戳失效后只读判定，到期不删除并发新建的倒计时。
+timer_read(){
+  local current=$1 end=''
+  timer_end=0 timer_left=0 timer_restore=normal
+  if is_paused; then timer_restore=paused; fi
+  if is_travel; then timer_restore=travel; return 0; fi
+  if [[ -f "$base/timer" ]] && read -r end < "$base/timer" &&
+     [[ "$end" =~ ^[1-9][0-9]{0,10}$ ]] && ((end>current && end-current<=86400)); then
+    timer_end=$end timer_left=$((end-current))
+  fi
+}
+timer_json(){
+  printf '{"expiresAt":%d,"remainingSeconds":%d,"restore":"%s"}' "$timer_end" "$timer_left" "$timer_restore"
+}
+timer_status(){
+  timer_read "$(clock)"
+  if [[ "${1:-}" == --json ]]; then timer_json; echo
+  elif ((timer_left)); then
+    echo "Timer: $(format_duration "$timer_left") remaining, expires=$timer_end restore=$timer_restore"
+  else echo 'Timer: inactive'; fi
+}
+timer_start(){
+  local duration=${1:-} seconds tmp
+  if [[ $# != 1 || ! "$duration" =~ ^([1-9][0-9]{0,3})(m|h)$ ]]; then
+    echo 'Usage: sudo lidfox timer start 30m|2h (1m-24h)' >&2; return 2
+  fi
+  seconds=$((${BASH_REMATCH[1]} * 60))
+  if [[ "$duration" == *h ]]; then seconds=$((seconds*60)); fi
+  if ((seconds>86400)); then echo 'Maximum duration: 24h' >&2; return 2; fi
+  if is_travel; then echo 'Exit travel mode first' >&2; return 1; fi
+  tmp=$(mktemp "$base/.timer.XXXXXXXX") || return 1
+  local current end
+  current=$(clock) || { rm -f "$tmp"; return 1; }
+  end=$((current+seconds))
+  if ! printf '%s\n' "$end" > "$tmp" || ! chmod 644 "$tmp" || ! mv -f "$tmp" "$base/timer"; then
+    rm -f "$tmp"; return 1
+  fi
+  record INFO "timer scheduled until=$end"
+  timer_status
+}
+timer_cancel(){
+  [[ -f "$base/timer" ]] || return 0
+  rm -f "$base/timer" || return 1
+  read_active_config
+  if (is_paused || schedule_pauses_now) && [[ -f "$base/timer.guard" ]]; then setflag 0 || return 1; fi
+  record INFO 'timer cancelled'
+}
+hold_active(){
+  local f pid active=1
+  for f in "$base"/hold.*; do
+    [[ -f "$f" ]] || continue
+    if read -r pid < "$f" && [[ "$pid" =~ ^[0-9]+$ ]] && ps -p "$pid" -o pid= >/dev/null 2>&1; then
+      active=0
+    elif [[ $EUID == 0 || -w "$f" ]]; then
+      rm -f "$f" 2>/dev/null || :
+    fi
+  done
+  return "$active"
+}
+trigger_match(){
+  trigger_matched=''
+  [[ -n "$TRIGGER_PROCESSES" ]] || return 1
+  local procs
+  if [[ -n "${LIDFOX_TEST_PROCS+x}" ]]; then
+    procs="$LIDFOX_TEST_PROCS"
+  else
+    procs=$(ps -eo comm= 2>/dev/null || :)
+  fi
+  [[ -n "$procs" ]] || return 1
+  local line base_proc procs_lc=$'\n' item item_lc
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    base_proc="${line##*/}"
+    procs_lc+="$(printf '%s' "$base_proc" | tr '[:upper:]' '[:lower:]')"$'\n'
+  done <<< "$procs"
+  local IFS=','
+  for item in $TRIGGER_PROCESSES; do
+    item="${item#"${item%%[![:space:]]*}"}"
+    item="${item%"${item##*[![:space:]]}"}"
+    [[ -n "$item" ]] || continue
+    item_lc=$(printf '%s' "$item" | tr '[:upper:]' '[:lower:]')
+    if [[ "$procs_lc" == *$'\n'"$item_lc"$'\n'* ]]; then
+      trigger_matched+="${trigger_matched:+,}$item"
+    fi
+  done
+  [[ -n "$trigger_matched" ]]
+}
+temporary_override_active(){
+  override_now=0 hold_now=0 trigger_now=0 trigger_matched=''
+  is_travel && return 1
+  if ((timer_left>0)); then override_now=1; fi
+  if hold_active; then override_now=1 hold_now=1; fi
+  if trigger_match; then override_now=1 trigger_now=1; fi
+  ((override_now))
+}
+schedule_in_window(){
+  local hhmm="${LIDFOX_TEST_HHMM:-$(date +%H:%M)}"
+  [[ "$hhmm" =~ ^([0-9]{2}):([0-9]{2})$ ]] || return 1
+  local cur=$((10#${BASH_REMATCH[1]} * 60 + 10#${BASH_REMATCH[2]}))
+  [[ "$SCHEDULE_START" =~ ^([0-9]{2}):([0-9]{2})$ ]] || return 1
+  local start=$((10#${BASH_REMATCH[1]} * 60 + 10#${BASH_REMATCH[2]}))
+  [[ "$SCHEDULE_END" =~ ^([0-9]{2}):([0-9]{2})$ ]] || return 1
+  local end=$((10#${BASH_REMATCH[1]} * 60 + 10#${BASH_REMATCH[2]}))
+  ((start == end)) && return 1
+  if ((start < end)); then
+    ((cur >= start && cur < end))
+  else
+    ((cur >= start || cur < end))
+  fi
+}
+schedule_pauses_now(){
+  case "$SCHEDULE_MODE" in
+    quiet-hours) schedule_in_window ;;
+    work-hours) ! schedule_in_window ;;
+    *) return 1 ;;
+  esac
+}
+# 临近操作前重查暂停状态，避免取消后又按旧快照保活。
+pause_effective(){
+  is_paused || schedule_pauses_now || return 1
+  local timer_end timer_left timer_restore override_now hold_now trigger_now trigger_matched
+  timer_read "$(clock)"
+  ! temporary_override_active
+}
 request_sleep(){ pmset sleepnow; }
 setflag(){ pmset -a disablesleep "$1"; }
 should_keep_display_awake(){
@@ -294,6 +460,7 @@ init_state(){
   low_batt_latched=0 deep_save_latched=0 travel_saw_closed=0
   last_state='' thermal_throttled=0 thermal_valid=0 failures=0
   last_wake='' last_loop=0 pending=0 attempts=0 due=0
+  next_load=0 phase='' segment_phase=''
   prev_lid='' segment='' last_pct=-1 last_heartbeat=0
   display_pid='' last_report='' heartbeat_failed=0
 }
@@ -309,16 +476,33 @@ finish_segment(){
       rate=$(awk -v d="$delta" -v s="$dur" 'BEGIN{printf "%.1f%%/h",-d*3600/s}')
     fi
   fi
-  record_battery "reason=$1 source=$segment duration=$(format_duration "$dur") start=$start_pct% end=$end% delta=$delta discharge=$rate"
+  record_battery "reason=$1 source=$segment duration=$(format_duration "$dur") start=$start_pct% end=$end% delta=$delta discharge=$rate phase=$segment_phase start_ts=$started end_ts=$2"
   segment=''
 }
 track_segment(){
-  if ((woke)); then finish_segment wake_gap "$last_loop" "$last_pct"; fi
+  phase=$reason
+  if ((want)); then
+    phase=normal
+    if [[ "$deep" == active ]]; then phase=deep_save; fi
+  fi
+  if ((woke)) && [[ -n "$segment" ]]; then
+    local from=$segment delta=NA
+    finish_segment wake_gap "$last_loop" "$last_pct"
+    if ((now>last_loop)); then
+      if ((last_pct>=0 && last_pct<=100 && pct>=0 && pct<=100)); then delta=$((pct-last_pct)); fi
+      record_battery "reason=wake_gap source=$from duration=$(format_duration "$((now-last_loop))") start=$last_pct% end=$pct% delta=$delta discharge=NA phase=sleep_or_gap start_ts=$last_loop end_ts=$now end_source=$src"
+    fi
+  fi
   if [[ "$lid" != Yes ]]; then finish_segment lid_open_or_unknown "$now" "$pct"
   else
     if [[ "$segment" != "$src" ]]; then
       finish_segment source_change "$now" "$pct"
-      segment=$src started=$now start_pct=$pct
+    elif [[ "$segment_phase" != "$phase" ]]; then
+      finish_segment phase_change "$now" "$pct"
+    fi
+    if [[ -z "$segment" ]]; then
+      segment=$src started=$now start_pct=$pct segment_phase=$phase next_load=0
+      record POWER "segment start phase=$phase src=$src pct=$pct%"
     fi
   fi
   if [[ "$lid" != "$prev_lid" ]]; then
@@ -333,7 +517,7 @@ sync_flag(){
   actual=$(readflag)
   before=$actual
   if [[ "$actual" != "$want" ]]; then
-    if ((want)) && (is_paused || is_travel); then return; fi
+    if ((want)) && (pause_effective || is_travel); then return; fi
     if ! setflag "$want"; then record ERROR "pmset failed target=$want"; fi
     actual=$(readflag)
     if [[ "$actual" != "$want" ]]; then record ERROR "verification failed target=$want actual=$actual"
@@ -384,7 +568,7 @@ active_sleep(){
   load_config || :
   read -r check_src check_pct <<< "$(readpower)"
   check_lid=$(readlid)
-  if ! eligible "$check_src" "$check_pct" "$check_lid" || is_paused; then
+  if ! eligible "$check_src" "$check_pct" "$check_lid" || pause_effective || is_travel; then
     if ((paused || !ENABLE_DEEP_SAVE)) || ! deep_eligible "$check_src" "$check_pct" "$check_lid"; then
       restore_profile && deep=off deep_tries=0 deep_check=0 || deep=restore_pending
     fi
@@ -418,9 +602,54 @@ heartbeat_write(){
     last_report=$report last_heartbeat=$now
   fi
 }
+sample_environment(){
+  local snapshot
+  if [[ "${running:-0}" == 1 ]] && snapshot=$("$base/thermal-check" --snapshot 2>/dev/null) &&
+     [[ "$snapshot" =~ ^[0-9]{10}[[:space:]](Yes|No)[[:space:]](0\ nominal|1\ fair|2\ serious|3\ critical)$ ]]; then
+    read -r now lid therm_lvl therm_name <<< "$snapshot"
+  else
+    now=$(clock)
+    lid=$(readlid)
+    read -r therm_lvl therm_name <<< "$(read_thermal)"
+  fi
+}
+
+# 仅保留短进程名，不读取命令参数。采样复用守护循环，不另行唤醒系统。
+load_rows(){
+  LC_ALL=C ps -A -o pid=,pcpu=,rss=,ucomm=
+}
+sample_load() (
+  set -o pipefail
+  umask 077
+  [[ ! -L "$load_log" && ( ! -e "$load_log" || -f "$load_log" ) ]] || exit 1
+  local rows
+  rows=$(load_rows | awk '
+    NF>=4 && $2+0>=20 {
+      cpu=$2+0; name=$4
+      for(i=5;i<=NF;i++) name=name "_" $i
+      sub(/^.*\//,"",name); gsub(/[^A-Za-z0-9_.-]/,"_",name)
+      for(j=1;j<=5 && score[j]>=cpu;j++) {}
+      if(j>5) next
+      for(k=5;k>j;k--){score[k]=score[k-1]; item[k]=item[k-1]}
+      score[j]=cpu; item[j]=sprintf("pid=%d name=%s cpu=%.1f%% rss_kib=%d",$1,name,cpu,$3)
+    }
+    END{for(i=1;i<=5 && score[i]>0;i++) printf " | %s",item[i]}
+  ') || exit 1
+  rotate_log "$load_log" || exit 1
+  if [[ ! -e "$load_log" ]]; then
+    : > "$load_log" || exit 1
+    if ((EUID==0)); then chgrp admin "$load_log" && chmod 640 "$load_log" || exit 1; fi
+  fi
+  echo "$(date '+%F %T') ts=$now phase=$phase src=$src pct=$pct% top_cpu_ge20=${rows:-none}" >> "$load_log"
+)
+maybe_sample_load(){
+  [[ "$lid" == Yes && "$want" == 1 && "$woke" == 0 && "$now" -ge "$next_load" && ! -e "$base/disable-load" ]] || return 0
+  next_load=$((now+60))
+  sample_load || record ERROR "load sample failed"
+}
 tick(){
   load_config || :
-  now=$(clock)
+  sample_environment
   local stamp gap
   stamp=$(wake_stamp)
   gap=$((now-last_loop))
@@ -433,10 +662,19 @@ tick(){
   fi
   [[ -n "$stamp" ]] && last_wake=$stamp
   read -r src pct <<< "$(readpower)"
-  lid=$(readlid)
-  read -r therm_lvl therm_name <<< "$(read_thermal)"
-  paused=0 travel=0
-  if is_paused; then paused=1; fi
+  paused=0 travel=0 schedule_paused=0
+  timer_read "$now"
+  temporary_override_active || :
+  if is_paused || schedule_pauses_now; then
+    # 临时覆盖期间即使主进程崩溃，Watchdog 也要负责释放防休眠。
+    if ((override_now==0)); then
+      paused=1
+      is_paused || schedule_paused=1
+    elif [[ ! -f "$base/timer.guard" ]] && ! touch "$base/timer.guard"; then
+      paused=1
+      record ERROR 'timer guard unavailable; staying paused'
+    fi
+  fi
   if is_travel; then
     if [[ "$lid" == Yes ]]; then
       travel_saw_closed=1
@@ -474,6 +712,9 @@ tick(){
   manage_display
   track_segment
   sync_flag
+  if [[ -f "$base/timer.guard" && "$actual" == 0 && "$deep" == off ]] && ((override_now==0)); then
+    rm -f "$base/timer.guard"
+  fi
   if ! heartbeat_write; then
     # 心跳无法落盘时主动释放，避免和 Watchdog 反复争用。
     stop_display
@@ -484,6 +725,7 @@ tick(){
     return 0
   fi
   active_sleep
+  if [[ "${running:-0}" == 1 ]]; then maybe_sample_load; fi
 }
 
 json_escape(){
@@ -543,8 +785,13 @@ collect_runtime_status(){
   st_flag=$(readflag)
   st_lid=$(readlid)
   read -r st_therm_lvl st_therm_name <<< "$(read_thermal)"
-  st_paused=0
-  if is_paused; then st_paused=1; fi
+  st_paused=0 st_schedule_paused=0
+  timer_read "$(clock)"
+  temporary_override_active || :
+  if (is_paused || schedule_pauses_now) && ((override_now==0)); then
+    st_paused=1
+    is_paused || st_schedule_paused=1
+  fi
 }
 
 status(){
@@ -568,8 +815,8 @@ status(){
       source=daemon
       chealth=$(report_field "$st_report" config "$config_health")
     fi
-    printf '{"version":"%s","daemon":{"status":"%s","pid":%s,"heartbeatAge":%s},"watchdog":{"status":"%s","pid":%s,"heartbeatAge":%s},"powerSource":"%s","batteryPct":%s,"lidClosed":"%s","sleepDisabled":%s,"thermalState":"%s","paused":%s,"policy":"%s","displayMode":"%s","displayPid":"%s","deepSave":"%s","deepSaveThreshold":%s,"lowBatteryThreshold":%s,"configHealth":"%s","configured":{"displayMode":"%s","deepSaveThreshold":%s,"lowBatteryThreshold":%s,"configHealth":"%s"},"effective":{"source":"%s","displayMode":"%s","deepSaveThreshold":%s,"lowBatteryThreshold":%s},"lastReport":{"policy":"%s","deepSave":"%s","heartbeatAge":%s}}\n' \
-      "$(json_escape "$version")" \
+    printf '{"timer":%s,"scheduleMode":"%s","schedulePaused":%s,"triggerActive":%s,"triggerProcesses":"%s","holdActive":%s,"version":"%s","daemon":{"status":"%s","pid":%s,"heartbeatAge":%s},"watchdog":{"status":"%s","pid":%s,"heartbeatAge":%s},"powerSource":"%s","batteryPct":%s,"lidClosed":"%s","sleepDisabled":%s,"thermalState":"%s","paused":%s,"policy":"%s","displayMode":"%s","displayPid":"%s","deepSave":"%s","deepSaveThreshold":%s,"lowBatteryThreshold":%s,"configHealth":"%s","configured":{"displayMode":"%s","deepSaveThreshold":%s,"lowBatteryThreshold":%s,"configHealth":"%s"},"effective":{"source":"%s","displayMode":"%s","deepSaveThreshold":%s,"lowBatteryThreshold":%s},"lastReport":{"policy":"%s","deepSave":"%s","heartbeatAge":%s}}\n' \
+      "$(timer_json)" "$(json_escape "$SCHEDULE_MODE")" "$( ((st_schedule_paused)) && echo true || echo false )" "$( ((trigger_now)) && echo true || echo false )" "$(json_escape "$trigger_matched")" "$( ((hold_now)) && echo true || echo false )" "$(json_escape "$version")" \
       "$(json_escape "$st_daemon_health")" "${st_daemon_pid:-null}" "$st_daemon_age" \
       "$(json_escape "$st_watchdog_health")" "${st_watchdog_pid:-null}" "$st_watchdog_age" \
       "$(json_escape "$st_src")" "${st_pct:--1}" "$(json_escape "$st_lid")" \
@@ -591,6 +838,7 @@ status(){
   echo "Watchdog=$st_watchdog_health pid=${st_watchdog_pid:-none} HeartbeatAge=$wa_str"
   pmset -g batt
   echo "SleepDisabled=${st_flag:-unknown} LidClosed=$st_lid ThermalState=$st_therm_lvl $st_therm_name"
+  if ((timer_left)); then timer_status; fi
   if ((st_paused)); then echo "Pause requested"; fi
   if [[ -f "$battery_log" ]]; then tail -5 "$battery_log"; fi
   if [[ -f "$log" ]]; then tail -8 "$log"; fi
@@ -619,12 +867,19 @@ explain_cmd(){
   else
     read -r therm_lvl therm_name <<< "$(read_thermal)"
   fi
+  local override_now=0 hold_now=0 trigger_now=0 trigger_matched='' schedule_paused=0
+  local timer_end=0 timer_left=0 timer_restore=normal
+  timer_read "$(clock)"
+  temporary_override_active || :
   if [[ -n "${LIDFOX_TEST_PAUSED:-}" ]]; then
     paused=$LIDFOX_TEST_PAUSED
-  elif is_paused; then
+    if ((paused)) && ((override_now)); then paused=0; fi
+  elif (is_paused || schedule_pauses_now) && ((override_now==0)); then
     paused=1
+    is_paused || schedule_paused=1
   fi
   collect_runtime_status
+  if ((timer_left)); then paused=0; fi
   if ((THERMAL_THRESHOLD > 0 && (therm_lvl < 0 || therm_lvl >= THERMAL_THRESHOLD))); then
     therm_active=1
   elif ((THERMAL_THRESHOLD > 0 && therm_lvl > THERMAL_RESUME_THRESHOLD)) &&
@@ -646,7 +901,7 @@ explain_cmd(){
       *) decision="ALLOW_SLEEP" ;;
     esac
   fi
-  if (( !paused && ENABLE_DEEP_SAVE )) && deep_eligible "$src" "$pct" "$lid"; then deep_now=1; fi
+  if (( !paused && !travel_now && ENABLE_DEEP_SAVE )) && deep_eligible "$src" "$pct" "$lid"; then deep_now=1; fi
   local deep_actual=0
   if [[ "$st_daemon_health" == RUNNING && "$st_report" == *" deep=active"* ]]; then
     deep_actual=1
@@ -666,8 +921,8 @@ explain_cmd(){
     next_tr="Battery <= $LOW_BATTERY_THRESHOLD% -> Release keep-awake (allow system sleep)"
   fi
   if ((json)); then
-    printf '{"decision":"%s","reason":"%s","powerSource":"%s","batteryPct":%s,"lidClosed":"%s","thermalState":"%s","paused":%s,"displayMode":"%s","displayKeepAwake":%s,"deepSaveEnabled":%s,"deepSaveActive":%s,"deepSaveActual":%s,"deepSaveThreshold":%s,"lowBatteryThreshold":%s,"activeSleepEnabled":%s,"nextTransition":"%s"}\n' \
-      "$decision" "$reason" "$(json_escape "$src")" "${pct:--1}" "$(json_escape "$lid")" \
+    printf '{"timer":%s,"scheduleMode":"%s","schedulePaused":%s,"triggerActive":%s,"triggerProcesses":"%s","holdActive":%s,"decision":"%s","reason":"%s","powerSource":"%s","batteryPct":%s,"lidClosed":"%s","thermalState":"%s","paused":%s,"displayMode":"%s","displayKeepAwake":%s,"deepSaveEnabled":%s,"deepSaveActive":%s,"deepSaveActual":%s,"deepSaveThreshold":%s,"lowBatteryThreshold":%s,"activeSleepEnabled":%s,"nextTransition":"%s"}\n' \
+      "$(timer_json)" "$(json_escape "$SCHEDULE_MODE")" "$( ((schedule_paused)) && echo true || echo false )" "$( ((trigger_now)) && echo true || echo false )" "$(json_escape "$trigger_matched")" "$( ((hold_now)) && echo true || echo false )" "$decision" "$reason" "$(json_escape "$src")" "${pct:--1}" "$(json_escape "$lid")" \
       "$(json_escape "$therm_name")" "$( ((paused)) && echo true || echo false )" \
       "$(json_escape "$DISPLAY_MODE")" "$( ((disp_now)) && echo true || echo false )" \
       "$( ((ENABLE_DEEP_SAVE)) && echo true || echo false )" \
@@ -676,6 +931,7 @@ explain_cmd(){
       "$( ((ENABLE_ACTIVE_SLEEP)) && echo true || echo false )" "$(json_escape "$next_tr")"
     return 0
   fi
+  if ((timer_left)); then timer_status; fi
   echo "Current decision: $decision ($reason)"
   echo "Power source: $src"
   echo "Battery: ${pct}%"
@@ -756,6 +1012,37 @@ doctor_cmd(){
 
 main(){
  case "${1:-}" in
+   hold)
+     shift
+     [[ "${1:-}" == -- ]] && shift
+     if [[ $# == 0 ]]; then
+       echo 'Usage: lidfox hold -- <command...>' >&2
+       return 2
+     fi
+     if [[ "$script_dir" == "$base" && $EUID == 0 ]]; then
+       if is_travel; then
+         echo 'Exit travel mode first' >&2
+         return 1
+       fi
+       local hold_file="$base/hold.$$" rc=0
+       printf '%s\n' "$$" > "$hold_file" && chmod 644 "$hold_file"
+       trap 'rm -f "$hold_file"' EXIT INT TERM
+       "$@" || rc=$?
+       rm -f "$hold_file"
+       trap - EXIT INT TERM
+       return "$rc"
+     fi
+     if is_paused; then
+       echo 'Note: LidFox is paused; using caffeinate for idle wake (use sudo lidfox hold -- ... for closed-lid override).' >&2
+     fi
+     /usr/bin/caffeinate -i -- "$@"
+     return ;;
+   timer)
+     case "${2:-status}" in
+       status) timer_status "${3:-}"; return ;;
+       start|cancel) ;;
+       *) echo 'Usage: lidfox timer {start 30m|status [--json]|cancel}' >&2; return 2 ;;
+     esac ;;
    version) echo "$version"; return ;;
    test)
      load_config "${LIDFOX_TEST_CONFIG:-$script_dir/../config/config.conf}" || return 1
@@ -766,6 +1053,11 @@ main(){
    status) status "${2:-}"; return ;;
    explain) explain_cmd "${2:-}"; return ;;
    doctor) doctor_cmd "${2:-}"; return ;;
+   report)
+     shift
+     local rep_script="$base/lidfox-report.py"
+     [[ "$script_dir" == "$base" ]] || rep_script="$script_dir/../tools/lidfox-report.py"
+     exec /usr/bin/python3 "$rep_script" "$@" ;;
    mcp)
      local mcp_bin="$base/lidfox-mcp"
      [[ -x "$mcp_bin" ]] || mcp_bin="$script_dir/../build/lidfox-mcp"
@@ -790,9 +1082,15 @@ main(){
  [[ "$script_dir" == "$base" ]] || { echo "Use the installed daemon for this command" >&2; return 1; }
  [[ $EUID == 0 ]] || { echo '请使用 sudo'; return 1; }
  case "$1" in
-   pause) touch "$base/paused" && setflag 0 && record INFO 'pause requested' ;;
-   resume) rm -f "$base/paused" "$base/travel" && record INFO 'resume requested' ;;
-   travel) touch "$base/travel" && setflag 0 && record INFO 'travel mode requested (will resume on next lid open)' ;;
+   timer)
+     if [[ "$2" == start ]]; then shift 2; timer_start "$@"
+     else
+       [[ $# == 2 ]] || return 2
+       timer_cancel
+     fi ;;
+   pause) rm -f "$base/timer" && touch "$base/paused" && setflag 0 && record INFO 'pause requested' ;;
+   resume) rm -f "$base/timer" "$base/paused" "$base/travel" && record INFO 'resume requested' ;;
+   travel) rm -f "$base/timer" && touch "$base/travel" && setflag 0 && record INFO 'travel mode requested (will resume on next lid open)' ;;
    uninstall)
      pkill -x LidFox >/dev/null 2>&1 || :
      if launchctl print system/org.lidfox.watchdog >/dev/null 2>&1; then launchctl bootout system/org.lidfox.watchdog || return 1; fi
@@ -802,16 +1100,21 @@ main(){
      [[ "$original" == 0 || "$original" == 1 ]] && setflag "$original" || return 1
      rm -rf "$base/LidFox.app" /Applications/LidFox.app
      if [[ -L /usr/local/bin/lidfox && "$(readlink /usr/local/bin/lidfox)" == "$base/lidfox" ]]; then rm -f /usr/local/bin/lidfox; fi
-     rm -f "$base/watchdog.heartbeat" "$base/watchdog.heartbeat.new" "$base/original" "$base/deep.original.new" "$plist" /Library/LaunchDaemons/org.lidfox.watchdog.plist "$base/paused" "$base/travel" "$base/config.conf" "$base/config.default.conf" "$base/thermal-check" "$base/lidfox-core" "$base/lidfox-ctl" "$base/lidfox-sched" "$base/lidfox-power" "$base/lidfox-mcp" "$base/lidfox-menu" "$base/.DS_Store" "$heartbeat" "$heartbeat.new" "$base/lidfox" "$base/lidfox-watchdog" || return 1
+     rm -f "$base"/hold.* "$base/timer.guard" "$base/timer" "$base/disable-load" "$base/watchdog.heartbeat" "$base/watchdog.heartbeat.new" "$base/original" "$base/deep.original.new" "$plist" /Library/LaunchDaemons/org.lidfox.watchdog.plist "$base/paused" "$base/travel" "$base/config.conf" "$base/config.default.conf" "$base/lidfox-report.py" "$base/thermal-check" "$base/lidfox-core" "$base/lidfox-ctl" "$base/lidfox-sched" "$base/lidfox-power" "$base/lidfox-mcp" "$base/lidfox-menu" "$base/.DS_Store" "$heartbeat" "$heartbeat.new" "$base/lidfox" "$base/lidfox-watchdog" || return 1
      rmdir "$base"
      pkgutil --forget org.lidfox.pkg >/dev/null 2>&1 || : ;;
    run)
      running=1
      init_state
      trap 'exit 0' TERM INT
-     trap 'stop_display; restore_profile' EXIT
+     trap 'finish_segment stopped "$last_loop" "$last_pct"; stop_display; restore_profile' EXIT
      record INFO "LidFox v$version started"
-     while :; do tick; sleep "$CHECK_INTERVAL"; done ;;
+     while :; do
+       tick
+       delay=$CHECK_INTERVAL
+       if ((timer_left>0 && timer_left<delay)); then delay=$timer_left; fi
+       sleep "$delay"
+     done ;;
    *) return 2 ;;
  esac
 }

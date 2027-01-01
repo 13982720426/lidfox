@@ -83,7 +83,7 @@ restore_profile() {
 # 仅在主守护进程失联且心跳明显超时时介入，避免与 launchd 正常重启竞争。
 check_once() {
   [[ -x "$base/lidfox" ]] || return 0
-  if [[ -f "$base/paused" ]]; then bad_since=0; return 0; fi
+  if [[ -f "$base/paused" && ! -f "$base/timer.guard" ]]; then bad_since=0; return 0; fi
 
   local now ts report pid interval age stale_limit hard_limit reason="" gap
   now=$(clock)

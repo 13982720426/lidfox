@@ -198,4 +198,112 @@ l=Yes; step 110; check "$flag/$reason" '0/travel'
 l=No; step 115; check "$flag/$reason" '1/battery_ok'
 [[ ! -f "$base/travel" ]] || { echo "FAIL: travel marker not cleared on lid open" >&2; exit 1; }
 
+# 倒计时只覆盖暂停，热保护、低电量和临近休眠的二次检查仍生效。
+reset; p=80
+touch "$base/paused"
+step 100; check "$flag/$reason" '0/paused'
+timer_start 1m >/dev/null
+step 105; check "$flag/$timer_left/$timer_restore" '1/55/paused'
+[[ -f "$base/timer.guard" ]] || exit 1
+h=2; step 110; check "$flag/$reason" '0/thermal_protection'
+h=0; step 115; check "$flag/$timer_left" '1/45'
+p=20; step 120; check "$flag/$reason" '0/low_battery'
+step 125; step 130; check "$calls" 1
+p=80; step 135; check "$flag" 1
+init_state; step 159; check "$flag/$timer_left" '1/1'
+step 160; check "$flag/$reason/$timer_left" '0/paused/0'
+[[ ! -f "$base/timer.guard" ]] || exit 1
+timer_start 2h >/dev/null
+step 165; check "$timer_left" 7195
+timer_start 1m >/dev/null
+step 170; check "$timer_left" 55
+timer_cancel
+step 175; check "$flag/$reason" '0/paused'
+echo invalid > "$base/timer"
+step 180; check "$flag/$timer_left" '0/0'
+touch "$base/travel"
+if timer_start 1m >/dev/null 2>&1; then exit 1; fi
+rm -f "$base/travel" "$base/paused"
+timer_start 1m >/dev/null
+step 185; check "$timer_restore/$flag" 'normal/1'
+step 245; check "$timer_left/$flag/$reason" '0/1/battery_ok'
+timer_cancel
+
+# 阶段边界使用同一读数，采样缺口不能计入清醒放电。
+reset
+battery_log=$tmp/phases
+load_log=$tmp/load
+src=Battery lid=Yes want=1 reason=battery_ok woke=0 now=100 pct=40
+track_segment
+load_rows(){
+  printf '%s\n' '1 19.9 1 hidden' '2 20 2 /bin/At Limit' '3 200 3 hot' '4 90 4 b' '5 60 5 c' '6 50 6 d' '7 30 7 e'
+}
+maybe_sample_load
+now=159; maybe_sample_load
+check "$(awk 'END{print NR}' "$load_log")" 1
+grep -q 'pid=3 name=hot.*pid=7 name=e' "$load_log"
+check "$(grep -o 'pid=' "$load_log" | wc -l | tr -d ' ')" 5
+load_rows(){ echo '2 20 2 /bin/At Limit'; }
+now=160 pct=35 deep=active; track_segment; maybe_sample_load
+grep -q 'phase=deep_save.*name=At_Limit' "$load_log"
+grep -q 'delta=-5 .*phase=normal start_ts=100 end_ts=160' "$battery_log"
+now=220 pct=20 want=0 reason=low_battery; track_segment; maybe_sample_load
+grep -q 'delta=-15 .*phase=deep_save' "$battery_log"
+now=230; track_segment
+now=900 pct=19 woke=1 lid=No; track_segment; maybe_sample_load
+grep -q 'delta=-1 discharge=NA phase=sleep_or_gap start_ts=230 end_ts=900' "$battery_log"
+check "$(awk 'END{print NR}' "$load_log")" 2
+running=1
+printf '%s\n' '#!/bin/bash' 'echo "1798682919 No 0 nominal"' > "$base/thermal-check"
+chmod 700 "$base/thermal-check"
+sample_environment
+check "$now/$lid/$therm_name" "1798682919/No/nominal"
+echo 'echo invalid' > "$base/thermal-check"
+sample_environment
+check "$now/$lid/$therm_name" "$t/$l/mock"
+
+# TRIGGER_PROCESSES validation & temporary override while paused
+if parse_config 'TRIGGER_PROCESSES=UU;rm -rf /' >/dev/null 2>&1; then
+  echo "FAIL: invalid TRIGGER_PROCESSES with semicolon should fail" >&2; exit 1
+fi
+reset; p=85; touch "$base/paused"
+printf 'TRIGGER_PROCESSES=RustDesk, UU\n' > "$config_file"
+LIDFOX_TEST_PROCS=$'/usr/sbin/syslogd\n/Applications/RustDesk.app/Contents/MacOS/RustDesk'
+step 100
+check "$flag/$paused" '1/0'
+[[ "$trigger_matched" == *'RustDesk'* ]] || { echo "FAIL: expected RustDesk match" >&2; exit 1; }
+LIDFOX_TEST_PROCS=$'/usr/sbin/syslogd'
+step 105
+check "$flag/$paused" '0/1'
+unset LIDFOX_TEST_PROCS
+printf 'TRIGGER_PROCESSES=\n' > "$config_file"
+
+# hold.<pid> overrides paused while alive and cleans up when dead
+printf '%s\n' "$$" > "$base/hold.$$"
+step 110
+check "$flag/$paused" '1/0'
+rm -f "$base/hold.$$"
+printf '99999999\n' > "$base/hold.99999999"
+step 115
+check "$flag/$paused" '0/1'
+[[ ! -f "$base/hold.99999999" ]] || { echo "FAIL: stale hold file should be pruned" >&2; exit 1; }
+rm -f "$base/paused"
+
+# Time-of-day schedule (quiet-hours cross-midnight & work-hours)
+if parse_config $'SCHEDULE_MODE=quiet-hours\nSCHEDULE_START=25:00\nSCHEDULE_END=07:00' >/dev/null 2>&1; then
+  echo "FAIL: invalid SCHEDULE_START should fail" >&2; exit 1
+fi
+reset; p=85
+printf 'SCHEDULE_MODE=quiet-hours\nSCHEDULE_START=23:00\nSCHEDULE_END=07:00\n' > "$config_file"
+LIDFOX_TEST_HHMM=23:30 step 120
+check "$flag/$paused" '0/1'
+LIDFOX_TEST_HHMM=08:00 step 125
+check "$flag/$paused" '1/0'
+printf 'SCHEDULE_MODE=work-hours\nSCHEDULE_START=09:00\nSCHEDULE_END=22:00\n' > "$config_file"
+LIDFOX_TEST_HHMM=14:00 step 130
+check "$flag/$paused" '1/0'
+LIDFOX_TEST_HHMM=22:30 step 135
+check "$flag/$paused" '0/1'
+unset LIDFOX_TEST_HHMM
+
 echo "PASS $count checks + invalid config, segment and rotation tests"

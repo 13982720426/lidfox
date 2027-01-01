@@ -4,9 +4,9 @@ LidFox installs two system services, `org.lidfox.daemon` and `org.lidfox.watchdo
 
 ## Version scope
 
-This guidance covers `v1.5.0` (the CLI daemons, `/Applications/LidFox.app` menu bar app, `/usr/local/bin/lidfox`, the `.pkg` installer, and the preview read-only `lidfox-mcp` server). Please identify the exact tag or commit in a report. Release `.pkg` installers are currently unsigned/unnotarized; verify integrity with the accompanying `.sha256` file.
+This guidance covers `v1.6.0` (the CLI daemons, `/Applications/LidFox.app` menu bar app, `/usr/local/bin/lidfox`, the `.pkg` installer, and the preview read-only `lidfox-mcp` server). Please identify the exact tag or commit in a report. Release `.pkg` installers are currently unsigned/unnotarized; verify integrity with the accompanying `.sha256` file.
 - **Menu bar UI (`LidFox.app`)**: reads status as the current user and invokes macOS administrator authorization prompts for configuration writes or pause/resume.
-- **MCP server (`lidfox-mcp`)**: exposes read-only tools only (`status`, `diagnose`, `explain`, `battery_stats`) and explicitly blocks `shutdown`, `uninstall`, and `protection.disable`.
+- **MCP server (`lidfox-mcp`)**: exposes read-only tools only (`lidfox_status`, `lidfox_diagnose`, `lidfox_explain`, `lidfox_battery_stats`, `lidfox_report` with redacted process names) and explicitly blocks `lidfox_shutdown`, `lidfox_uninstall`, `lidfox_disable_protection`, `shutdown.now`, `uninstall`, and `protection.disable`.
 
 ## Reporting a Vulnerability
 

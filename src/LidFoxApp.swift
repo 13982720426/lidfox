@@ -2,6 +2,8 @@ import SwiftUI
 import AppKit
 import IOKit
 import ServiceManagement
+import CryptoKit
+import UniformTypeIdentifiers
 
 struct LidFoxExplainSnapshot: Decodable {
     let decision: String
@@ -20,6 +22,11 @@ struct LidFoxExplainSnapshot: Decodable {
     let lowBatteryThreshold: Int
     let activeSleepEnabled: Bool
     let nextTransition: String
+    let triggerActive: Bool?
+    let triggerProcesses: String?
+    let holdActive: Bool?
+    let scheduleMode: String?
+    let schedulePaused: Bool?
 }
 
 struct LidFoxDoctorReport: Decodable {
@@ -31,6 +38,74 @@ struct LidFoxDoctorReport: Decodable {
     let externalAssertions: String
 }
 
+struct LidFoxReportPhase: Decodable {
+    let durationSec: Int
+    let batteryDelta: Int
+    let batteryDurationSec: Int
+    let ratePctPerHour: Double?
+}
+
+struct LidFoxReportProcess: Decodable, Identifiable {
+    var id: String { name }
+    let name: String
+    let count: Int
+    let maxCpuPct: Double
+    let frequent: Bool?
+    let maxRssMiB: Double
+}
+
+struct LidFoxReportEvents: Decodable {
+    let corrections: Int
+    let sleepRequests: Int
+    let wakeGaps: Int
+    let thermalProtections: Int
+    let errors: Int
+}
+
+struct LidFoxSleepReport: Decodable {
+    let hasData: Bool
+    let mode: String
+    let startTime: String?
+    let endTime: String?
+    let durationSec: Int?
+    let durationText: String?
+    let startPct: Int?
+    let endPct: Int?
+    let deltaPct: Int?
+    let phases: [String: LidFoxReportPhase]?
+    let loadSamples: Int?
+    let topProcesses: [LidFoxReportProcess]?
+    let events: LidFoxReportEvents?
+}
+
+struct GitHubReleaseAsset: Decodable {
+    let name: String
+    let browserDownloadUrl: String
+    enum CodingKeys: String, CodingKey {
+        case name
+        case browserDownloadUrl = "browser_download_url"
+    }
+}
+
+struct GitHubLatestRelease: Decodable {
+    let tagName: String
+    let htmlUrl: String
+    let assets: [GitHubReleaseAsset]
+    enum CodingKeys: String, CodingKey {
+        case tagName = "tag_name"
+        case htmlUrl = "html_url"
+        case assets
+    }
+}
+
+struct AvailableUpdateInfo {
+    let version: String
+    let releaseURL: URL
+    let pkgURL: URL?
+    let pkgName: String?
+    let sha256URL: URL?
+}
+
 struct LidFoxStatusThresholds: Decodable {
     let source: String?
     let displayMode: String
@@ -39,7 +114,13 @@ struct LidFoxStatusThresholds: Decodable {
     let configHealth: String?
 }
 
+struct LidFoxTimer: Decodable {
+    let expiresAt: Int
+    let restore: String
+}
+
 struct LidFoxStatusSnapshot: Decodable {
+    let timer: LidFoxTimer?
     let paused: Bool
     let policy: String
     let deepSave: String
@@ -58,6 +139,10 @@ struct EditableConfig: Codable, Equatable {
     var sleepGraceSeconds: Int = 10
     var thermalThreshold: Int = 2
     var thermalResumeThreshold: Int = 1
+    var triggerProcesses: String = ""
+    var scheduleMode: String = "off"
+    var scheduleStart: String = "23:00"
+    var scheduleEnd: String = "07:00"
 }
 
 struct SavedProfile: Codable, Identifiable, Equatable {
@@ -134,6 +219,7 @@ final class LidFoxViewModel: ObservableObject {
     @Published var snapshot: LidFoxExplainSnapshot?
     @Published var statusReport: LidFoxStatusSnapshot?
     @Published var doctor: LidFoxDoctorReport?
+    @Published var sleepReport: LidFoxSleepReport?
     @Published var draft = EditableConfig()
     @Published var savedConfig = EditableConfig()
     @Published var savedProfiles: [SavedProfile] = []
@@ -153,6 +239,8 @@ final class LidFoxViewModel: ObservableObject {
     private var isRefreshing = false
     private var hasLoadedConfigOnce = false
     private let lidStateMachine = LidLockStateMachine()
+    var menuVisible = false
+    private var backgroundTicks = 0
     private var lidMonitor: LidMonitor?
     private let cliPath = "/Library/PrivilegedHelperTools/org.lidfox.daemon/lidfox"
     private let configPath = "/Library/PrivilegedHelperTools/org.lidfox.daemon/config.conf"
@@ -190,7 +278,19 @@ final class LidFoxViewModel: ObservableObject {
         self.lidMonitor = monitor
         refresh()
         timer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.refresh() }
+            Task { @MainActor in
+                guard let self else { return }
+                // 锁屏兜底直接读取 IOKit，后台每六轮才运行完整诊断。
+                self.backgroundTicks += 1
+                if let closed = self.lidMonitor?.sample() {
+                    self.lidStateMachine.receiveIOKit(closed: closed, lockEnabled: self.lockOnLidClose) {
+                        self.lockScreenNow()
+                    }
+                    if !self.menuVisible && self.backgroundTicks < 6 { return }
+                }
+                self.backgroundTicks = 0
+                self.refresh()
+            }
         }
     }
 
@@ -325,12 +425,215 @@ final class LidFoxViewModel: ObservableObject {
         }
     }
 
+    @Published private(set) var readingReport = false
+    @Published private(set) var reportFailed = false
+    @Published var reportDays: Int = 0
+    @Published var availableUpdate: AvailableUpdateInfo?
+    @Published private(set) var checkingUpdate = false
+    @Published private(set) var downloadingUpdate = false
+    @Published var selectedTab: MenuTab = .overview
+    @Published var showAdvancedSettings = false
+    @Published var isPickingApp = false
+
+    func reopenMenuBarPopover() {
+        guard !menuVisible else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+            NSApp.activate(ignoringOtherApps: true)
+            for window in NSApp.windows {
+                if let btn = Self.findStatusBarButton(in: window.contentView) {
+                    btn.performClick(nil)
+                    return
+                }
+            }
+        }
+    }
+
+    private static func findStatusBarButton(in view: NSView?) -> NSStatusBarButton? {
+        guard let view else { return nil }
+        if let btn = view as? NSStatusBarButton { return btn }
+        for sub in view.subviews {
+            if let found = findStatusBarButton(in: sub) { return found }
+        }
+        return nil
+    }
+
+    static let currentAppVersion = "1.6.0"
+
+    static func isNewerVersion(_ remote: String, than current: String) -> Bool {
+        let parse: (String) -> [Int] = { raw in
+            let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                .replacingOccurrences(of: "^[vV]", with: "", options: .regularExpression)
+            return cleaned.split(separator: ".").map { part in
+                Int(part.prefix(while: { $0.isNumber })) ?? 0
+            }
+        }
+        let r = parse(remote)
+        let c = parse(current)
+        let count = max(r.count, c.count)
+        for i in 0..<count {
+            let rv = i < r.count ? r[i] : 0
+            let cv = i < c.count ? c[i] : 0
+            if rv != cv { return rv > cv }
+        }
+        return false
+    }
+
+    func checkForUpdates(manual: Bool = false) {
+        guard !checkingUpdate else { return }
+        if !manual {
+            let last = UserDefaults.standard.double(forKey: "lidfox_last_update_check")
+            if last > 0 && Date().timeIntervalSince1970 - last < 86400 { return }
+        }
+        guard let url = URL(string: "https://api.github.com/repos/13982720426/lidfox/releases/latest") else { return }
+        checkingUpdate = true
+        var req = URLRequest(url: url, timeoutInterval: 5)
+        req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        req.setValue("LidFox/\(Self.currentAppVersion)", forHTTPHeaderField: "User-Agent")
+        Task.detached(priority: .utility) {
+            defer { Task { @MainActor in self.checkingUpdate = false } }
+            do {
+                let (data, resp) = try await URLSession.shared.data(for: req)
+                guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
+                    if manual {
+                        await MainActor.run {
+                            self.setActionMessage(self.msg("检查更新失败，请稍后重试", "Update check failed"))
+                        }
+                    }
+                    return
+                }
+                let rel = try JSONDecoder().decode(GitHubLatestRelease.self, from: data)
+                await MainActor.run {
+                    UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: "lidfox_last_update_check")
+                    if Self.isNewerVersion(rel.tagName, than: Self.currentAppVersion),
+                       let htmlURL = URL(string: rel.htmlUrl),
+                       htmlURL.scheme?.lowercased() == "https" {
+                        let pkgAsset = rel.assets.first(where: { $0.name.hasSuffix("-arm64.pkg") })
+                            ?? rel.assets.first(where: { $0.name.hasSuffix("-universal.pkg") })
+                            ?? rel.assets.first(where: { $0.name.hasSuffix(".pkg") })
+                        let pkgURL = pkgAsset.flatMap { URL(string: $0.browserDownloadUrl) }.flatMap { $0.scheme?.lowercased() == "https" ? $0 : nil }
+                        let shaAsset = pkgAsset.flatMap { pkg in
+                            rel.assets.first(where: { $0.name == "\(pkg.name).sha256" })
+                        }
+                        let shaURL = shaAsset.flatMap { URL(string: $0.browserDownloadUrl) }.flatMap { $0.scheme?.lowercased() == "https" ? $0 : nil }
+                        self.availableUpdate = AvailableUpdateInfo(
+                            version: rel.tagName,
+                            releaseURL: htmlURL,
+                            pkgURL: pkgURL,
+                            pkgName: pkgAsset.map { ($0.name as NSString).lastPathComponent },
+                            sha256URL: shaURL
+                        )
+                        if manual {
+                            self.setActionMessage(self.msg("发现新版本 \(rel.tagName)", "New version \(rel.tagName) available"))
+                        }
+                    } else {
+                        self.availableUpdate = nil
+                        if manual {
+                            self.setActionMessage(self.msg("当前已是最新版本", "Already up to date"))
+                        }
+                    }
+                }
+            } catch {
+                if manual {
+                    await MainActor.run {
+                        self.setActionMessage(self.msg("检查更新失败，请检查网络", "Update check failed"))
+                    }
+                }
+            }
+        }
+    }
+
+    func downloadAndInstallUpdate() {
+        guard let upd = availableUpdate, !downloadingUpdate else { return }
+        guard let pkgURL = upd.pkgURL,
+              let rawName = upd.pkgName,
+              let shaURL = upd.sha256URL else {
+            setActionMessage(msg("缺少校验文件或安装包，已打开发布页", "Missing checksum or package; opened release page"))
+            NSWorkspace.shared.open(upd.releaseURL)
+            return
+        }
+        let pkgName = (rawName as NSString).lastPathComponent
+        guard !pkgName.isEmpty, pkgName.hasSuffix(".pkg") else {
+            NSWorkspace.shared.open(upd.releaseURL)
+            return
+        }
+        downloadingUpdate = true
+        setActionMessage(msg("正在下载安装包 \(upd.version)…", "Downloading \(upd.version)…"))
+        Task.detached(priority: .userInitiated) {
+            defer { Task { @MainActor in self.downloadingUpdate = false } }
+            do {
+                let (tmpPkg, pkgResp) = try await URLSession.shared.download(for: URLRequest(url: pkgURL, timeoutInterval: 60))
+                guard let http = pkgResp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                    throw URLError(.badServerResponse)
+                }
+                let dir = FileManager.default.temporaryDirectory.appendingPathComponent("LidFoxUpdate-\(upd.version)", isDirectory: true)
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                let destPkg = dir.appendingPathComponent(pkgName)
+                if FileManager.default.fileExists(atPath: destPkg.path) {
+                    try FileManager.default.removeItem(at: destPkg)
+                }
+                try FileManager.default.moveItem(at: tmpPkg, to: destPkg)
+
+                let (shaData, shaResp) = try await URLSession.shared.data(for: URLRequest(url: shaURL, timeoutInterval: 15))
+                guard let shaHTTP = shaResp as? HTTPURLResponse, (200...299).contains(shaHTTP.statusCode),
+                      let shaText = String(data: shaData, encoding: .utf8),
+                      let expected = shaText.split(whereSeparator: { $0.isWhitespace }).first.map({ String($0).lowercased() }),
+                      expected.count == 64 else {
+                    try? FileManager.default.removeItem(at: destPkg)
+                    await MainActor.run {
+                        self.setActionMessage(self.msg("校验文件获取失败，请前往发布页下载", "Checksum unavailable; opening release page"))
+                        NSWorkspace.shared.open(upd.releaseURL)
+                    }
+                    return
+                }
+                let pkgBytes = try Data(contentsOf: destPkg)
+                let actual = SHA256.hash(data: pkgBytes).map { String(format: "%02x", $0) }.joined()
+                guard actual == expected else {
+                    try? FileManager.default.removeItem(at: destPkg)
+                    await MainActor.run {
+                        self.setActionMessage(self.msg("安装包 SHA256 校验失败，已取消打开", "Installer SHA256 mismatch; aborted"))
+                    }
+                    return
+                }
+
+                await MainActor.run {
+                    NSWorkspace.shared.open(destPkg)
+                    self.setActionMessage(self.msg("校验通过，已打开安装器", "Verified; opened installer"))
+                }
+            } catch {
+                await MainActor.run {
+                    self.setActionMessage(self.msg("下载失败，已打开发布页", "Download failed; opened release page"))
+                    NSWorkspace.shared.open(upd.releaseURL)
+                }
+            }
+        }
+    }
+
+    func loadReport(days: Int? = nil) {
+        if let days { reportDays = days }
+        guard !readingReport else { return }
+        readingReport = true
+        reportFailed = false
+        let exe = cliPath
+        let args = reportDays == 7 ? ["report", "--days", "7", "--json"] : ["report", "--last", "--json"]
+        Task.detached(priority: .utility) {
+            let result = Self.fetchJSON(executable: exe, arguments: args, as: LidFoxSleepReport.self)
+            await MainActor.run {
+                self.readingReport = false
+                switch result {
+                case .success(let report): self.sleepReport = report
+                case .failure: self.reportFailed = true
+                }
+            }
+        }
+    }
+
     func refresh() {
         guard !isRefreshing else { return }
         guard FileManager.default.isExecutableFile(atPath: cliPath) else {
             snapshot = nil
             statusReport = nil
             doctor = nil
+            sleepReport = nil
             lastError = "LidFox 守护程序尚未安装"
             return
         }
@@ -436,6 +739,37 @@ final class LidFoxViewModel: ObservableObject {
             resumeVal = max(0, cfg.thermalThreshold - 1)
         }
         cfg.thermalResumeThreshold = resumeVal
+        let triggerItems = cfg.triggerProcesses
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard triggerItems.count <= 20 else {
+            setActionMessage(msg("触发进程最多支持 20 项", "At most 20 trigger processes are allowed"))
+            return
+        }
+        let triggerForbidden = CharacterSet.controlCharacters.union(CharacterSet(charactersIn: ";|&$`<>()[]{}!\\'\"#="))
+        if triggerItems.contains(where: { $0.count > 64 || $0.unicodeScalars.contains(where: { triggerForbidden.contains($0) }) }) {
+            setActionMessage(msg("触发进程单项不超过 64 字符且不能包含 ; | & $ ` < > ( ) [ ] { } ! ' \" \\ # =", "Each trigger process must be <= 64 chars without shell metacharacters"))
+            return
+        }
+        let sanitizedTriggers = triggerItems.joined(separator: ",")
+        let cleanStart = cfg.scheduleStart.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanEnd = cfg.scheduleEnd.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isValidHHMM: (String) -> Bool = { s in
+            let parts = s.split(separator: ":")
+            guard parts.count == 2, parts[0].count == 2, parts[1].count == 2,
+                  let hh = Int(parts[0]), let mm = Int(parts[1]),
+                  (0...23).contains(hh), (0...59).contains(mm) else { return false }
+            return true
+        }
+        if cfg.scheduleMode != "off" && (!isValidHHMM(cleanStart) || !isValidHHMM(cleanEnd) || cleanStart == cleanEnd) {
+            setActionMessage(msg("定时格式需为 HH:MM（如 23:00），且起止时间不能相同", "Schedule times must be HH:MM and not equal"))
+            return
+        }
+        var normalizedCfg = cfg
+        normalizedCfg.triggerProcesses = sanitizedTriggers
+        if isValidHHMM(cleanStart) { normalizedCfg.scheduleStart = cleanStart }
+        if isValidHHMM(cleanEnd) { normalizedCfg.scheduleEnd = cleanEnd }
         let updates: [(String, String)] = [
             ("LOW_BATTERY_THRESHOLD", "\(cfg.sleepThreshold)"),
             ("DEEP_SAVE_THRESHOLD", "\(cfg.deepSaveThreshold)"),
@@ -446,11 +780,15 @@ final class LidFoxViewModel: ObservableObject {
             ("CHECK_INTERVAL", "\(cfg.checkInterval)"),
             ("SLEEP_GRACE_SECONDS", "\(cfg.sleepGraceSeconds)"),
             ("THERMAL_THRESHOLD", "\(cfg.thermalThreshold)"),
-            ("THERMAL_RESUME_THRESHOLD", "\(resumeVal)")
+            ("THERMAL_RESUME_THRESHOLD", "\(resumeVal)"),
+            ("TRIGGER_PROCESSES", sanitizedTriggers),
+            ("SCHEDULE_MODE", normalizedCfg.scheduleMode),
+            ("SCHEDULE_START", normalizedCfg.scheduleStart),
+            ("SCHEDULE_END", normalizedCfg.scheduleEnd)
         ]
         runAdminShell(Self.atomicConfigScript(configPath: configPath, cliPath: cliPath, updates: updates), label: "配置已保存并生效") {
-            self.draft = cfg
-            self.savedConfig = cfg
+            self.draft = normalizedCfg
+            self.savedConfig = normalizedCfg
         }
     }
 
@@ -485,6 +823,22 @@ final class LidFoxViewModel: ObservableObject {
         let status = SMAppService.mainApp.status
         launchAtLogin = (status == .enabled || status == .requiresApproval)
         launchAtLoginRequiresApproval = (status == .requiresApproval)
+    }
+
+    func startTimer(minutes: Int) {
+        guard (1...1440).contains(minutes) else { return }
+        runAdminShell("\(cliPath) timer start \(minutes)m",
+                      label: msg("已设置保活倒计时", "Keep-awake timer set"))
+    }
+
+    func startTimedSession(minutes: Int) {
+        guard (1...1440).contains(minutes) else { return }
+        runAdminShell("\(cliPath) pause && (\(cliPath) timer start \(minutes)m || { \(cliPath) resume; exit 1; })",
+                      label: msg("已开启限时保活，到期后允许休眠", "Timed session active; sleep allowed after expiry"))
+    }
+
+    func cancelTimer() {
+        runAdminShell("\(cliPath) timer cancel", label: msg("已取消倒计时", "Timer cancelled"))
     }
 
     func activateTravelMode() {
@@ -585,13 +939,56 @@ final class LidFoxViewModel: ObservableObject {
     }
 
     private func runAdminShell(_ shellCmd: String, label: String, onSuccess: (@MainActor () -> Void)? = nil) {
+        guard !isBusy else { return }
         isBusy = true
         actionMessage = nil
         let escaped = shellCmd
             .replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"")
         let scriptSource = "do shell script \"\(escaped)\" with administrator privileges"
+        let appLang = UserDefaults.standard.string(forKey: "lidfox_lang") ?? (Locale.preferredLanguages.first?.hasPrefix("zh") == true ? "zh" : "en")
+        let isChinese = (appLang == "zh")
         Task.detached(priority: .userInitiated) {
+            let probe = Process()
+            probe.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
+            probe.arguments = ["-n", "true"]
+            probe.standardOutput = FileHandle.nullDevice
+            probe.standardError = FileHandle.nullDevice
+            var canSudo = false
+            if (try? probe.run()) != nil {
+                probe.waitUntilExit()
+                canSudo = (probe.terminationStatus == 0)
+            }
+            if canSudo {
+                let sudoProc = Process()
+                sudoProc.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
+                sudoProc.arguments = ["-n", "/bin/sh", "-c", shellCmd]
+                let errPipe = Pipe()
+                sudoProc.standardOutput = FileHandle.nullDevice
+                sudoProc.standardError = errPipe
+                var ok = false
+                var errMsg = isChinese ? "操作失败" : "Operation failed"
+                if (try? sudoProc.run()) != nil {
+                    let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+                    sudoProc.waitUntilExit()
+                    ok = (sudoProc.terminationStatus == 0)
+                    let text = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    if !text.isEmpty { errMsg = text }
+                }
+                let sudoOK = ok
+                let sudoErr = errMsg
+                await MainActor.run {
+                    self.isBusy = false
+                    if sudoOK {
+                        onSuccess?()
+                        self.setActionMessage(label)
+                    } else {
+                        self.setActionMessage(sudoErr)
+                    }
+                    self.refresh()
+                }
+                return
+            }
             var errorDict: NSDictionary?
             let script = NSAppleScript(source: scriptSource)
             let ok = script?.executeAndReturnError(&errorDict) != nil
@@ -649,6 +1046,10 @@ final class LidFoxViewModel: ObservableObject {
             case "SLEEP_GRACE_SECONDS": if let n = Int(v) { cfg.sleepGraceSeconds = n }
             case "THERMAL_THRESHOLD": if let n = Int(v) { cfg.thermalThreshold = n }
             case "THERMAL_RESUME_THRESHOLD": if let n = Int(v) { cfg.thermalResumeThreshold = n }
+            case "TRIGGER_PROCESSES": cfg.triggerProcesses = v
+            case "SCHEDULE_MODE": cfg.scheduleMode = v
+            case "SCHEDULE_START": cfg.scheduleStart = v
+            case "SCHEDULE_END": cfg.scheduleEnd = v
             default: break
             }
         }
@@ -732,12 +1133,10 @@ struct LidFoxMenuApp: App {
 
 struct PopoverContentView: View {
     @ObservedObject var vm: LidFoxViewModel
-    @State private var tab: MenuTab = .overview
     @State private var showSaveProfilePopover = false
     @State private var newProfileName = ""
     @State private var renamingProfile: SavedProfile?
     @State private var renameText = ""
-    @State private var showAdvancedSettings = false
     @State private var showUninstallConfirm = false
     @AppStorage("lidfox_lang") private var lang: String = (Locale.preferredLanguages.first?.hasPrefix("zh") == true ? "zh" : "en")
 
@@ -749,9 +1148,9 @@ struct PopoverContentView: View {
             headerView
 
             Picker("", selection: Binding(
-                get: { tab },
+                get: { vm.selectedTab },
                 set: { newTab in
-                    tab = newTab
+                    vm.selectedTab = newTab
                     if newTab != .settings { vm.discardDraft() }
                 }
             )) {
@@ -762,11 +1161,12 @@ struct PopoverContentView: View {
             .pickerStyle(.segmented)
 
             Group {
-                switch tab {
+                switch vm.selectedTab {
                 case .overview:
-                    VStack(alignment: .leading, spacing: 12) {
-                        overviewTab
-                        Spacer(minLength: 0)
+                    ScrollView(.vertical, showsIndicators: false) {
+                        VStack(alignment: .leading, spacing: 9) {
+                            overviewTab
+                        }
                     }
                 case .settings:
                     ScrollView(.vertical, showsIndicators: false) {
@@ -775,14 +1175,18 @@ struct PopoverContentView: View {
                         }
                     }
                 case .diagnostics:
-                    VStack(alignment: .leading, spacing: 12) {
-                        diagnosticsTab
-                        Spacer(minLength: 0)
+                    ScrollView(.vertical, showsIndicators: false) {
+                        VStack(alignment: .leading, spacing: 10) {
+                            diagnosticsTab
+                        }
+                        .onAppear {
+                            if vm.sleepReport == nil { vm.loadReport() }
+                        }
                     }
                 }
             }
             .frame(maxWidth: .infinity)
-            .frame(height: 238, alignment: .topLeading)
+            .frame(height: 256, alignment: .topLeading)
             .transaction { $0.animation = nil }
 
             if let msg = vm.actionMessage {
@@ -794,10 +1198,27 @@ struct PopoverContentView: View {
 
             Divider()
 
-            HStack {
-                Text("v1.5.0")
+            HStack(spacing: 8) {
+                Text("v\(LidFoxViewModel.currentAppVersion)")
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
+                if let upd = vm.availableUpdate {
+                    Button(vm.downloadingUpdate ? t("下载中…", "Downloading…") : t("安装 \(upd.version)", "Install \(upd.version)")) {
+                        vm.downloadAndInstallUpdate()
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.blue)
+                    .disabled(vm.downloadingUpdate)
+                } else {
+                    Button(vm.checkingUpdate ? t("检查中…", "Checking…") : t("检查更新", "Check Updates")) {
+                        vm.checkForUpdates(manual: true)
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .disabled(vm.checkingUpdate)
+                }
                 Spacer()
                 Button(t("退出", "Quit")) { NSApplication.shared.terminate(nil) }
                     .buttonStyle(.borderless)
@@ -808,8 +1229,16 @@ struct PopoverContentView: View {
         .padding(12)
         .frame(width: 340)
         .background(.regularMaterial)
+        .onAppear {
+            vm.menuVisible = true
+            vm.refresh()
+            vm.checkForUpdates(manual: false)
+        }
         .onDisappear {
-            vm.discardDraft()
+            vm.menuVisible = false
+            if !vm.isPickingApp {
+                vm.discardDraft()
+            }
         }
     }
 
@@ -840,6 +1269,54 @@ struct PopoverContentView: View {
             }
             .buttonStyle(.borderless)
             .help(t("刷新状态", "Refresh"))
+        }
+    }
+
+    @ViewBuilder
+    private func timerRow(_ timer: LidFoxTimer) -> some View {
+        HStack(spacing: 6) {
+            Menu {
+                Section(t("保持当前策略，仅加倒计时", "Keep policy + timer")) {
+                    ForEach([15, 30, 60, 120, 240, 480], id: \.self) { minutes in
+                        Button(minutes < 60 ? t("\(minutes) 分钟", "\(minutes) min") :
+                               t("\(minutes / 60) 小时", "\(minutes / 60) h")) {
+                            vm.startTimer(minutes: minutes)
+                        }
+                    }
+                }
+                Section(t("限时保活（到期允许休眠）", "Timed session (sleep after)")) {
+                    ForEach([30, 60, 120, 240], id: \.self) { minutes in
+                        Button(minutes < 60 ? t("\(minutes) 分钟后休眠", "\(minutes) min then sleep") :
+                               t("\(minutes / 60) 小时后休眠", "\(minutes / 60) h then sleep")) {
+                            vm.startTimedSession(minutes: minutes)
+                        }
+                    }
+                }
+            } label: {
+                Label(t("临时保活", "Timer"), systemImage: "timer")
+            }
+            .fixedSize()
+            .disabled(vm.isBusy || !vm.isDaemonRunning || timer.restore == "travel")
+            Spacer()
+            if timer.expiresAt > 0 {
+                TimelineView(.periodic(from: .now, by: 1)) { context in
+                    let left = max(0, timer.expiresAt - Int(context.date.timeIntervalSince1970))
+                    Text(String(format: "%02d:%02d:%02d", left / 3600, (left / 60) % 60, left % 60))
+                        .monospacedDigit()
+                }
+                Button(t("取消", "Cancel")) { vm.cancelTimer() }.disabled(vm.isBusy)
+            } else if timer.restore == "travel" {
+                Text(t("携带模式中", "Travel mode"))
+            }
+        }
+        .controlSize(.small)
+        .font(.caption)
+        .help(t("重新选择时长会重置倒计时。低电量和过热保护优先。", "Choose a duration to reset the timer. Battery and thermal protection take priority."))
+        if timer.restore != "travel" {
+            Text(timer.restore == "paused" ? t("到期恢复暂停", "Returns to paused") :
+                    t("到期继续正常守护，不会强制休眠", "Returns to normal policy, no forced sleep"))
+                .font(.caption2)
+                .foregroundStyle(.secondary)
         }
     }
 
@@ -895,6 +1372,24 @@ struct PopoverContentView: View {
                     .fill(Color.primary.opacity(0.05))
                     .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.primary.opacity(0.08), lineWidth: 1))
             )
+
+            if let timer = vm.statusReport?.timer {
+                timerRow(timer)
+            }
+            if s.triggerActive == true, let matched = s.triggerProcesses, !matched.isEmpty {
+                Label(t("进程触发保活: \(matched)", "Triggered by: \(matched)"), systemImage: "bolt.fill")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.blue)
+            } else if s.holdActive == true {
+                Label(t("命令行保活中 (lidfox hold)", "Command hold active (lidfox hold)"), systemImage: "terminal.fill")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.blue)
+            }
+            if s.schedulePaused == true {
+                Label(t("定时计划暂停中", "Paused by schedule"), systemImage: "clock.badge.checkmark")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.orange)
+            }
 
             VStack(alignment: .leading, spacing: 6) {
                 let effDisplayMode = vm.daemonState == .running ? (vm.statusReport?.effective.displayMode ?? s.displayMode) : s.displayMode
@@ -1133,14 +1628,14 @@ struct PopoverContentView: View {
                     .padding(.vertical, 1)
 
                 Button {
-                    showAdvancedSettings.toggle()
+                    vm.showAdvancedSettings.toggle()
                 } label: {
                     HStack {
                         Text(t("高级设置（一般无需修改）", "Advanced Settings"))
                             .font(.caption2.weight(.medium))
                             .foregroundStyle(.secondary)
                         Spacer()
-                        Image(systemName: showAdvancedSettings ? "chevron.up" : "chevron.down")
+                        Image(systemName: vm.showAdvancedSettings ? "chevron.up" : "chevron.down")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
@@ -1148,7 +1643,7 @@ struct PopoverContentView: View {
                 }
                 .buttonStyle(.plain)
 
-                if showAdvancedSettings {
+                if vm.showAdvancedSettings {
                     VStack(alignment: .leading, spacing: 4) {
                         HStack {
                             Text(t("过热保护", "Thermal Guard")).font(.caption)
@@ -1183,6 +1678,98 @@ struct PopoverContentView: View {
                             help: t("刚跌破休眠电量时先等几秒再确认一次，防止电量读数瞬时抖动导致误休眠。默认 10 秒，一般不用改。", "Seconds to wait and re-check before sleeping after hitting low battery, avoiding false triggers. Default 10s."),
                             value: $vm.draft.sleepGraceSeconds, range: 0...600, step: 5
                         )
+
+                        VStack(alignment: .leading, spacing: 5) {
+                            HStack(spacing: 4) {
+                                Text(t("进程触发保活", "Process Triggers"))
+                                    .font(.caption)
+                                SettingHelpButton(text: t(
+                                    "当守护处于暂停状态时，检测到以下任一进程运行会自动临时保活，退出后恢复暂停；低电量和过热保护仍优先。",
+                                    "While paused, running any listed process temporarily keeps the Mac awake until it exits. Battery and thermal limits still apply."
+                                ))
+                                Spacer()
+                                Button(t("选择应用…", "Choose App…")) {
+                                    pickTriggerApps()
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                            }
+                            TextField(t("逗号分隔，如 UU,RustDesk,Xcode", "Comma-separated, e.g. UU,RustDesk,Xcode"), text: $vm.draft.triggerProcesses)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.caption)
+                            let remoteCandidates: [(String, String)] = [
+                                ("UU", "UU"),
+                                ("RustDesk", "RustDesk"),
+                                (t("向日葵", "Sunlogin"), "SunloginClient"),
+                                ("AnyDesk", "AnyDesk")
+                            ]
+                            let aiCandidates: [(String, String)] = [
+                                ("DSH", "DeepSeek Harness"),
+                                ("ChatGPT", "ChatGPT"),
+                                ("Claude", "claude"),
+                                ("Codex", "codex"),
+                                ("Ollama", "ollama"),
+                                ("Xcode", "Xcode")
+                            ]
+                            HStack(spacing: 4) {
+                                Text(t("远程:", "Remote:"))
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                ForEach(remoteCandidates, id: \.1) { label, proc in
+                                    let active = isTriggerSelected(proc)
+                                    Button(label) { toggleTriggerProcess(proc) }
+                                        .buttonStyle(.bordered)
+                                        .tint(active ? .accentColor : .secondary)
+                                        .controlSize(.mini)
+                                }
+                            }
+                            HStack(spacing: 4) {
+                                Text("AI:")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                ForEach(aiCandidates, id: \.1) { label, proc in
+                                    let active = isTriggerSelected(proc)
+                                    Button(label) { toggleTriggerProcess(proc) }
+                                        .buttonStyle(.bordered)
+                                        .tint(active ? .accentColor : .secondary)
+                                        .controlSize(.mini)
+                                }
+                            }
+                        }
+
+                        VStack(alignment: .leading, spacing: 5) {
+                            HStack(spacing: 4) {
+                                Text(t("定时计划", "Schedule")).font(.caption)
+                                SettingHelpButton(text: t(
+                                    "按固定时间段自动暂停或仅在时段内保活（支持跨午夜，如 23:00–07:00）。临时倒计时、命令保活或触发应用仍可临时覆盖。",
+                                    "Automatically pause during quiet hours or keep awake only during work hours (cross-midnight supported). Timers, hold, and triggers still override."
+                                ))
+                                Spacer()
+                                Picker("", selection: $vm.draft.scheduleMode) {
+                                    Text(t("关闭", "Off")).tag("off")
+                                    Text(t("夜间暂停", "Quiet Hours")).tag("quiet-hours")
+                                    Text(t("仅时段保活", "Work Hours")).tag("work-hours")
+                                }
+                                .labelsHidden()
+                                .controlSize(.small)
+                                .frame(width: 118)
+                            }
+                            if vm.draft.scheduleMode != "off" {
+                                HStack(spacing: 6) {
+                                    Text(t("起", "From")).font(.caption2).foregroundStyle(.secondary)
+                                    TextField("23:00", text: $vm.draft.scheduleStart)
+                                        .textFieldStyle(.roundedBorder)
+                                        .font(.caption)
+                                        .frame(width: 62)
+                                    Text(t("止", "To")).font(.caption2).foregroundStyle(.secondary)
+                                    TextField("07:00", text: $vm.draft.scheduleEnd)
+                                        .textFieldStyle(.roundedBorder)
+                                        .font(.caption)
+                                        .frame(width: 62)
+                                    Spacer()
+                                }
+                            }
+                        }
 
                         HStack(spacing: 8) {
                             Button(t("导出诊断报告", "Export Diagnostics")) {
@@ -1244,6 +1831,76 @@ struct PopoverContentView: View {
         }
     }
 
+    private func triggerList() -> [String] {
+        vm.draft.triggerProcesses
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
+    private func isTriggerSelected(_ name: String) -> Bool {
+        triggerList().contains { $0.caseInsensitiveCompare(name) == .orderedSame }
+    }
+
+    private func toggleTriggerProcess(_ name: String) {
+        var list = triggerList()
+        if let idx = list.firstIndex(where: { $0.caseInsensitiveCompare(name) == .orderedSame }) {
+            list.remove(at: idx)
+        } else {
+            list.append(name)
+        }
+        vm.draft.triggerProcesses = list.joined(separator: ",")
+    }
+
+    private func pickTriggerApps() {
+        guard !vm.isPickingApp else { return }
+        vm.isPickingApp = true
+        let panel = NSOpenPanel()
+        panel.title = t("选择要触发保活的应用", "Choose Apps for Keep-Awake Trigger")
+        panel.directoryURL = URL(fileURLWithPath: "/Applications")
+        panel.allowedContentTypes = [.application]
+        panel.allowsMultipleSelection = true
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        NSApp.activate(ignoringOtherApps: true)
+        panel.begin { response in
+            Task { @MainActor in
+                defer {
+                    vm.isPickingApp = false
+                    vm.reopenMenuBarPopover()
+                }
+                guard response == .OK else { return }
+                var list = triggerList()
+                let forbidden = CharacterSet.controlCharacters.union(CharacterSet(charactersIn: ";|&$`<>()[]{}!\\'\"#="))
+                var skipped: [String] = []
+                for url in panel.urls {
+                    let execName = Bundle(url: url)?.executableURL?.lastPathComponent
+                        ?? url.deletingPathExtension().lastPathComponent
+                    let trimmed = execName.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmed.isEmpty, trimmed.count <= 64,
+                          trimmed.unicodeScalars.allSatisfy({ !forbidden.contains($0) }) else {
+                        skipped.append(url.lastPathComponent)
+                        continue
+                    }
+                    if !list.contains(where: { $0.caseInsensitiveCompare(trimmed) == .orderedSame }) {
+                        if list.count >= 20 {
+                            skipped.append(url.lastPathComponent)
+                            continue
+                        }
+                        list.append(trimmed)
+                    }
+                }
+                vm.draft.triggerProcesses = list.joined(separator: ",")
+                if !skipped.isEmpty {
+                    vm.actionMessage = t(
+                        "部分应用进程名含特殊字符未添加: \(skipped.joined(separator: ", "))",
+                        "Skipped unsupported process names: \(skipped.joined(separator: ", "))"
+                    )
+                }
+            }
+        }
+    }
+
     @ViewBuilder
     private var diagnosticsTab: some View {
         if let doc = vm.doctor {
@@ -1280,14 +1937,17 @@ struct PopoverContentView: View {
                     .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.primary.opacity(0.08), lineWidth: 1))
             )
 
-            HStack(spacing: 8) {
-                Button(t("主日志", "Daemon Log")) { vm.openLog("/var/log/lidfox.log") }
+            HStack(spacing: 6) {
+                Button(t("主日志", "Daemon")) { vm.openLog("/var/log/lidfox.log") }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                Button(t("看门狗日志", "Watchdog Log")) { vm.openLog("/var/log/lidfox-watchdog.log") }
+                Button(t("看门狗", "Watchdog")) { vm.openLog("/var/log/lidfox-watchdog.log") }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                Button(t("电量日志", "Battery Log")) { vm.openLog("/var/log/lidfox-battery.log") }
+                Button(t("电量", "Battery")) { vm.openLog("/var/log/lidfox-battery.log") }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                Button(t("负载", "Load")) { vm.openLog("/var/log/lidfox-load.log") }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
             }
@@ -1296,6 +1956,164 @@ struct PopoverContentView: View {
                 .font(.caption)
                 .foregroundStyle(.red)
         }
+
+        HStack(spacing: 6) {
+            Picker("", selection: Binding(
+                get: { vm.reportDays },
+                set: { vm.loadReport(days: $0) }
+            )) {
+                Text(t("最近一次", "Last")).tag(0)
+                Text(t("近 7 天", "7 Days")).tag(7)
+            }
+            .pickerStyle(.segmented)
+            .controlSize(.small)
+            .disabled(vm.readingReport)
+
+            Button(t("刷新", "Refresh")) { vm.loadReport() }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(vm.readingReport)
+        }
+        if vm.reportFailed {
+            Text(t("报告读取失败，请检查 CLI 版本和 Python 3 环境", "Report unavailable. Check CLI version and Python 3."))
+                .font(.caption)
+        }
+        if let rep = vm.sleepReport {
+            sleepReportCard(rep)
+                .opacity(vm.readingReport ? 0.65 : 1.0)
+        }
+    }
+
+    @ViewBuilder
+    private func sleepReportCard(_ rep: LidFoxSleepReport) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(rep.mode == "days" ? t("近 7 天耗电汇总", "7-Day Power Summary") : t("最近合盖报告", "Last Closed-Lid Report"))
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+                if rep.hasData, let dur = rep.durationText {
+                    Text(dur)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            if !rep.hasData {
+                Text(t("暂无合盖电池统计数据", "No closed-lid battery data recorded yet"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                if let sTime = rep.startTime, let eTime = rep.endTime {
+                    Text("\(sTime) → \(eTime)")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                if rep.mode == "days" {
+                    if let dp = rep.deltaPct {
+                        HStack {
+                            Text(t("合盖累计净变化", "Closed-lid net change"))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Text("\(dp > 0 ? "+\(dp)" : "\(dp)")%")
+                                .font(.caption.weight(.medium))
+                        }
+                    }
+                } else if let sp = rep.startPct, let ep = rep.endPct, let dp = rep.deltaPct {
+                    HStack {
+                        Text(t("电量变化", "Battery"))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Text("\(sp)% → \(ep)% (\(dp > 0 ? "+\(dp)" : "\(dp)")%)")
+                            .font(.caption.weight(.medium))
+                    }
+                } else if let dp = rep.deltaPct {
+                    HStack {
+                        Text(t("净电量变化", "Net Battery Delta"))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Text("\(dp > 0 ? "+\(dp)" : "\(dp)")%")
+                            .font(.caption.weight(.medium))
+                    }
+                }
+                if let phases = rep.phases {
+                    ForEach(["normal", "deep_save", "low_battery", "sleep_or_gap", "legacy", "other"], id: \.self) { key in
+                        if let p = phases[key], p.durationSec > 0 {
+                            HStack {
+                                Text(phaseLabel(key))
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Text(phaseSummary(p))
+                                    .font(.caption2.weight(.medium))
+                            }
+                        }
+                    }
+                }
+                if let procs = rep.topProcesses, !procs.isEmpty {
+                    Divider()
+                    Text(t("高负载进程 (CPU ≥ 20%)", "High-Load Processes (CPU ≥ 20%)"))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    ForEach(procs.prefix(3)) { proc in
+                        HStack {
+                            Text((proc.frequent == true ? t("高频 · ", "Frequent · ") : "") + proc.name)
+                                .font(.caption2.weight(.medium))
+                                .lineLimit(1)
+                            Spacer()
+                            Text("\(proc.count)/\(rep.loadSamples ?? 0) · \(String(format: "%.0f", proc.maxCpuPct))%")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                if let ev = rep.events {
+                    Text(t(
+                        "纠正 \(ev.corrections) · 休眠请求 \(ev.sleepRequests) · 唤醒间隔 \(ev.wakeGaps) · 错误 \(ev.errors)",
+                        "Corrections \(ev.corrections) · Sleep \(ev.sleepRequests) · Gaps \(ev.wakeGaps) · Errors \(ev.errors)"
+                    ))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .padding(10)
+        .background(
+            RoundedRectangle(cornerRadius: 10)
+                .fill(Color.primary.opacity(0.05))
+                .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.primary.opacity(0.08), lineWidth: 1))
+        )
+    }
+
+    private func phaseLabel(_ key: String) -> String {
+        switch key {
+        case "normal": return t("普通保活", "Normal keep-awake")
+        case "deep_save": return t("深度节能", "Deep Save")
+        case "low_battery": return t("低电量保护", "Low battery")
+        case "sleep_or_gap": return t("休眠/唤醒间隔", "Sleep / gap")
+        case "legacy": return t("旧版未分阶段", "Legacy unclassified")
+        case "other": return t("其他策略", "Other policies")
+        default: return key
+        }
+    }
+
+    private func phaseSummary(_ p: LidFoxReportPhase) -> String {
+        let dur = fmtReportDuration(p.durationSec)
+        let delta = p.batteryDurationSec > 0 ? " (\(p.batteryDelta > 0 ? "+\(p.batteryDelta)" : "\(p.batteryDelta)")%)" : ""
+        let rate = p.ratePctPerHour.map { String(format: " %.1f%%/h", $0) } ?? ""
+        return "\(dur)\(delta)\(rate)"
+    }
+
+    private func fmtReportDuration(_ sec: Int) -> String {
+        let s = max(0, sec)
+        let h = s / 3600
+        let m = (s % 3600) / 60
+        let r = s % 60
+        if h > 0 { return String(format: "%dh%02dm", h, m) }
+        if m > 0 { return String(format: "%dm%02ds", m, r) }
+        return "\(r)s"
     }
 
     private func modeButton(_ title: String, mode: String, current: String) -> some View {
@@ -1595,6 +2413,12 @@ final class LidMonitor {
             refcon,
             &notification
         )
+    }
+
+    func sample() -> Bool? {
+        guard rootDomain != 0, let closed = Self.readClamshell(rootDomain) else { return nil }
+        lastClosed = closed
+        return closed
     }
 
     private func handleInterest(service: io_service_t) {

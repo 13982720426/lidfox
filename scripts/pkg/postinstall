@@ -12,8 +12,7 @@ watchdog_plist="/Library/LaunchDaemons/$watchdog_label.plist"
 mkdir -p /usr/local/bin
 ln -sfn "$base/lidfox" /usr/local/bin/lidfox
 
-# Clean up legacy app location and stop old menu bar instances if upgrading
-pkill -x LidFox || true
+# Clean up legacy app location
 rm -rf "$base/LidFox.app"
 
 # Snapshot original SleepDisabled on first install
@@ -59,4 +58,5 @@ start_one() {
 
 start_one "$label" "$plist"
 start_one "$watchdog_label" "$watchdog_plist"
+/bin/bash "$(dirname "$0")/start-menu.sh" || echo "Open /Applications/LidFox.app manually" >&2
 exit 0

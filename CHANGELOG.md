@@ -2,7 +2,20 @@
 
 All notable changes to LidFox are documented in this file.
 
-## [Unreleased]
+## [1.6.0] - 2027-01-01
+
+- Add a shared CLI and menu keep-awake timer with automatic policy restoration, single-prompt timed sessions, and battery and thermal safeguards.
+- Add `lidfox report` (`--last`, `--days N`, `--json`, `--redact`, `--lang`), `lidfox_report` MCP tool, and Doctor tab `Last / 7 Days` report view.
+- Add `lidfox hold -- <command...>` and `TRIGGER_PROCESSES` (with native `.app` picker in Settings) for automatic temporary keep-awake while commands or apps run.
+- Add `SCHEDULE_MODE` (`off` / `quiet-hours` / `work-hours`) with `SCHEDULE_START` and `SCHEDULE_END` (cross-midnight supported).
+- Add in-app GitHub Release update check with `.pkg` download, `.sha256` verification, and `.github/workflows/release.yml` tag automation.
+
+## [1.5.1] - 2026-12-31
+
+- Launch the menu app as the active desktop user after full installation or upgrade.
+
+- Batch lid, time and thermal reads. Reduce hidden menu polling while retaining lock checks.
+- Split closed-lid discharge by phase and sampling gaps. Add rotating admin-only CPU snapshots.
 
 ## [1.5.0] - 2026-12-30
 

@@ -20,20 +20,25 @@ CFG
 plutil -lint build/LidFox.app/Contents/Info.plist >/dev/null
 
 # 2. Test stdio MCP server (initialize, tools/list, lidfox_explain, lidfox_battery_stats, forbidden tool)
-out=$(LIDFOX_BIN="$PWD/src/lidfox" LIDFOX_TEST_CONFIG="$tmp/config.conf" LIDFOX_TEST_LID="Yes" LIDFOX_TEST_POWER=$'Now drawing from '\''Battery Power'\''\n -InternalBattery-0 35%;' LIDFOX_TEST_THERMAL=0 LIDFOX_TEST_PAUSED=0 LIDFOX_BATTERY_LOG="$tmp/battery.log" build/lidfox-mcp <<'RPC'
+echo '2026-12-29 12:20:00 top_cpu_ge20= | name=PrivateApp cpu=64% rss_kib=2048' > "$tmp/load.log"
+out=$(LIDFOX_LOAD_LOG="$tmp/load.log" LIDFOX_LOG="$tmp/empty" LIDFOX_BIN="$PWD/src/lidfox" LIDFOX_TEST_CONFIG="$tmp/config.conf" LIDFOX_TEST_LID="Yes" LIDFOX_TEST_POWER=$'Now drawing from '\''Battery Power'\''\n -InternalBattery-0 35%;' LIDFOX_TEST_THERMAL=0 LIDFOX_TEST_PAUSED=0 LIDFOX_BATTERY_LOG="$tmp/battery.log" build/lidfox-mcp <<'RPC'
 {"jsonrpc":"2.0","id":1,"method":"initialize"}
 {"jsonrpc":"2.0","id":2,"method":"tools/list"}
 {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"lidfox_explain"}}
 {"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"lidfox_battery_stats"}}
-{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"lidfox_shutdown"}}
+{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"lidfox_report"}}
+{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"lidfox_shutdown"}}
 RPC
 )
 
-echo "$out" | sed -n '1p' | grep -q '"serverInfo":{"name":"lidfox-mcp","version":"1.5.0"}'
-echo "$out" | sed -n '2p' | grep -q '"lidfox_explain"'
+echo "$out" | sed -n '1p' | grep -q '"serverInfo":{"name":"lidfox-mcp","version":"1.6.0"}'
+echo "$out" | sed -n '2p' | grep -q '"lidfox_report"'
 echo "$out" | sed -n '3p' | grep -q 'KEEP_AWAKE'
 echo "$out" | sed -n '4p' | grep -q '9.5%'
-echo "$out" | sed -n '5p' | grep -q 'permission_denied'
+echo "$out" | sed -n '5p' | grep -q 'hasData.*true'
+echo "$out" | sed -n '5p' | grep -q process_1
+[[ "$out" != *PrivateApp* ]]
+echo "$out" | sed -n '6p' | grep -q 'permission_denied'
 
 # 3. MCP returns JSON-RPC error when underlying CLI fails
 err_out=$(LIDFOX_BIN="/usr/bin/false" build/lidfox-mcp <<'RPC'

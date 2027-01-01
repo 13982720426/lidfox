@@ -7,9 +7,9 @@ LidFox 让 MacBook 合盖后继续运行，方便长期远程访问。使用电�
 
 [English](README.md) · [快速开始](#快速开始) · [兼容性与验证](COMPATIBILITY.md) · [默认配置](config/config.conf) · [安全与恢复](SECURITY.md)
 
-> **v1.5.0 · 完整桌面应用 + PKG 安装包 + CLI 守护 + 只读 MCP 预览。** 守护进程以 root 身份运行，会修改全局休眠设置。请保持通风，放进背包前先暂停（或使用**携带模式**）并确认电脑能睡眠。休眠会中断远程连接，插电不一定能唤醒电脑。
+> **v1.6.0 · 完整桌面应用 + PKG 安装包 + CLI 守护 + 只读 MCP 预览。** 守护进程以 root 身份运行，会修改全局休眠设置。请保持通风，放进背包前先暂停（或使用**携带模式**）并确认电脑能睡眠。休眠会中断远程连接，插电不一定能唤醒电脑。
 >
-> * **正式功能**：合盖保活、两段式深度节能与主动休眠（支持默认 2% 单向电量回差 `BATTERY_HYSTERESIS=2`）、过热保护、独立 Watchdog、`DISPLAY_MODE` 显示策略（`always-on` / `system` / `lid-off`）、携带模式（`lidfox travel`）、`/Applications/LidFox.app`（支持 `SMAppService` 登录自启与合盖瞬时锁屏 `⌘L`）、全局 `/usr/local/bin/lidfox` 命令及 `.pkg` 安装包。
+> * **正式功能**：合盖保活、两段式深度节能与主动休眠（支持默认 2% 单向电量回差 `BATTERY_HYSTERESIS=2`）、过热保护、独立 Watchdog、`DISPLAY_MODE` 显示策略（`always-on` / `system` / `lid-off`）、携带模式（`lidfox travel`）、临时/限时保活倒计时（`lidfox timer`）、命令保活（`lidfox hold`）、应用/进程触发器（`TRIGGER_PROCESSES`）、定时计划（`SCHEDULE_MODE`）、合盖耗电与负载报告（`lidfox report` 与诊断页）、应用内 `.pkg` 下载校验更新、`/Applications/LidFox.app`（支持 `SMAppService` 登录自启与合盖瞬时锁屏 `⌘L`）、全局 `/usr/local/bin/lidfox` 命令及 `.pkg` 安装包。
 > * **预览功能**：只读 stdio MCP 服务（`lidfox mcp`）。
 > * **技术储备**：`LidFoxCore`、`LidFoxControl`、`LidFoxScheduler` 与 `LidFoxPower`（已独立编译并通过模拟测试，为后续原生 Swift 守护重构打基础）。
 
@@ -63,7 +63,7 @@ lidfox status                        # 全局命令 /usr/local/bin/lidfox
 
 ### 3. 暂停、恢复或修改配置
 
-以下命令沿用上面的 `fox` 变量；新开终端时先重新赋值。
+安装后可在任意终端直接运行全局命令 `lidfox`。
 
 | 想做的事 | 操作 |
 | --- | --- |
@@ -128,3 +128,42 @@ LidFox 最初是为了解决一个日常问题：合上 MacBook 后还能远程�
 - 应用签名、公证与包管理分发
 
 [变更记录](CHANGELOG.md) · [参与贡献](CONTRIBUTING.md) · [兼容性与验证](COMPATIBILITY.md)
+
+完整安装或升级完成后会尝试在当前桌面用户会话启动菜单栏。无人登录时请登录后首次手动打开 App。CLI-only 安装跳过该步骤。
+
+## 合盖诊断
+菜单收起时每 30 秒完整刷新，展开时每 5 秒刷新。合盖锁屏保留事件监听及 5 秒兜底。守护进程仍遵循 CHECK_INTERVAL。
+- /var/log/lidfox-battery.log 按电源和策略分段。normal 为常规保活，deep_save 为深度节能，low_battery 为低电量保护。sleep_or_gap 仅表示唤醒或采样缺口，不能单独证明休眠。delta 是结束减开始的电量百分点。
+- /var/log/lidfox-load.log 仅在合盖保活时于首轮及其后约每分钟记录 CPU ≥20% 的前五个进程（短名、PID、CPU、RSS KiB），无人达标记 none。快照可能遗漏短峰值，不能直接归因耗电。限 root 和管理员读取，按现有日志策略轮转，MCP 的 lidfox_report 只返回进程名已脱敏的统计，诊断导出不包含原始负载日志。管理员可在守护安装目录创建 disable-load 空文件停采，移除后恢复。
+
+在菜单栏「诊断」页打开或手动刷新最近合盖报告。报告依赖可用的 /usr/bin/python3。命令行支持 `lidfox report --last --lang zh` 和 `lidfox report --days 7 --json --redact`。分享前建议使用 --redact 隐藏进程名。
+
+多日统计按结束时间选取过去 N × 24 小时内的完整日志段，净变化是各段电量变化之和，包含合盖充电。未结束的日志段暂不显示。旧版未分阶段的数据独立列出。至少有 10 次有效采样、同名进程命中至少 80% 时标记「高频」，同一采样内只计一次。无采样可能是没有读取权限或采集已关闭。
+
+## 临时保活倒计时
+
+在菜单栏「概览 → 临时保活」选择 15、30 分钟或 1、2、4、8 小时。菜单栏与命令行共享同一份系统倒计时，可从任一入口重设或取消。写操作需要管理员权限。
+
+```bash
+sudo lidfox timer start 2h
+lidfox timer status
+lidfox timer status --json
+sudo lidfox timer cancel
+```
+
+- 支持 1 分钟到 24 小时的整数时长，例如 `45m`、`2h`。再次启动从当前时间重新计算。状态与解释的 JSON 均包含 `timer`，提供截止 Unix 秒、剩余秒数及恢复目标。
+- 若希望仅保活两小时，先暂停守护，再启动倒计时。到期或取消后恢复暂停，允许系统按需休眠。原本正常守护的机器会继续按原策略运行。倒计时不会强制休眠或修改显示策略。
+- 低电量、过热和深度节能策略照常生效。保护期间倒计时继续，到期后不补时。暂停、恢复或进入携带模式会取消倒计时，携带时无法启动。
+- 守护进程在下一轮检查时应用更改。截止时间使用系统时钟，睡眠时间计入，重启或退出菜单栏不重置。倒计时不会唤醒已睡眠的 Mac。
+- 菜单栏「临时保活」还提供 **「限时保活（到期允许休眠）」**，可在一次授权内同时完成暂停与倒计时设置。
+
+## 命令保活、应用触发与定时计划
+
+- **命令运行期间保活**：执行 `lidfox hold -- <command...>` 在命令运行期间保持唤醒（普通用户默认通过 `caffeinate -i` 防空闲休眠；使用 `sudo lidfox hold -- ...` 可在暂停状态下临时覆盖并启用合盖防休眠）。
+- **应用 / 进程触发器（`TRIGGER_PROCESSES`）**：可在 **配置 → 高级设置 → 进程触发保活** 中通过 **「选择应用…」** 多选 `.app` 或手输进程名。当守护处于暂停状态时，检测到任一目标进程运行即自动临时保活，退出后恢复暂停。
+- **定时计划（`SCHEDULE_MODE`、`SCHEDULE_START`、`SCHEDULE_END`）**：支持 `off`（关闭）、`quiet-hours`（指定时段内自动暂停，如 `23:00`–`07:00`）与 `work-hours`（仅在时段内保活），支持跨午夜。倒计时、`hold` 与进程触发仍可临时覆盖定时暂停；低电量、过热与携带模式始终优先。
+
+## 应用内更新与自动发布
+
+- 菜单栏底栏支持检查 GitHub `releases/latest`（展开时最多每 24 小时静默检测一次，也可手动点击「检查更新」）；发现新版本后点击 **「安装 `<version>`」** 会自动下载 `.pkg`、校验 `.sha256` 并拉起系统安装器。
+- 推送 `v*` 标签会自动触发 [`.github/workflows/release.yml`](.github/workflows/release.yml) 运行 `make test`、构建 `.pkg` 与 `.sha256` 并发布到 GitHub Release。

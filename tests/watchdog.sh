@@ -83,6 +83,13 @@ touch "$base/paused"
 sim_flag=1 sim_alive=0
 check_once
 assert_eq "$sim_flag" "1" "paused state does not intervene"
+touch "$base/timer.guard"
+check_once
+assert_eq "$sim_flag" "0" "timer over pause must not suppress watchdog recovery"
+rm -f "$base/timer.guard"
+sim_flag=1
+check_once
+assert_eq "$sim_flag" "1" "paused watchdog restored after timer"
 rm -f "$base/paused"
 
 # 8. Uninstalled ($base/lidfox missing) -> no action

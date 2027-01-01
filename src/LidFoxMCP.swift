@@ -10,7 +10,8 @@ let availableTools: [MCPTool] = [
     MCPTool(name: "lidfox_status", description: "Read current LidFox daemon, watchdog, and power status", readOnly: true),
     MCPTool(name: "lidfox_diagnose", description: "Run LidFox doctor diagnostics and assertion conflict checks", readOnly: true),
     MCPTool(name: "lidfox_explain", description: "Explain current policy decision and next transition", readOnly: true),
-    MCPTool(name: "lidfox_battery_stats", description: "Summarize segmented battery drain records", readOnly: true)
+    MCPTool(name: "lidfox_battery_stats", description: "Summarize segmented battery drain records", readOnly: true),
+    MCPTool(name: "lidfox_report", description: "Summarize last closed-lid session power, sleep, and redacted high-load processes", readOnly: true)
 ]
 
 let forbiddenTools: Set<String> = [
@@ -36,8 +37,9 @@ func runLidFoxCLI(_ args: [String], env: [String: String] = [:]) -> (Int32, Stri
     proc.standardError = errPipe
     do {
         try proc.run()
-        proc.waitUntilExit()
         let data = outPipe.fileHandleForReading.readDataToEndOfFile()
+        _ = errPipe.fileHandleForReading.readDataToEndOfFile()
+        proc.waitUntilExit()
         return (proc.terminationStatus, String(data: data, encoding: .utf8) ?? "")
     } catch {
         return (1, "failed to run lidfox: \(error)")
@@ -76,7 +78,7 @@ func handleJSONRPC(_ line: String) -> String? {
             "id": id,
             "result": [
                 "protocolVersion": "2024-11-05",
-                "serverInfo": ["name": "lidfox-mcp", "version": "1.5.0"],
+                "serverInfo": ["name": "lidfox-mcp", "version": "1.6.0"],
                 "capabilities": ["tools": ["listChanged": false]]
             ]
         ])
@@ -107,11 +109,12 @@ func handleJSONRPC(_ line: String) -> String? {
 
         let textResult: String
         switch name {
-        case "lidfox_status", "lidfox_diagnose", "lidfox_explain":
+        case "lidfox_status", "lidfox_diagnose", "lidfox_explain", "lidfox_report":
             let subcmd: [String]
             switch name {
             case "lidfox_status": subcmd = ["status", "--json"]
             case "lidfox_diagnose": subcmd = ["doctor", "--json"]
+            case "lidfox_report": subcmd = ["report", "--last", "--redact", "--json"]
             default: subcmd = ["explain", "--json"]
             }
             let (code, out) = runLidFoxCLI(subcmd)

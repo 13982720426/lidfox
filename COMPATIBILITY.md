@@ -15,6 +15,7 @@
 | `v1.4.0` RC (`c2d0068`) · 2026-12-29 | macOS 15.4 · arm64 | `make test` 通过 / passed | 干净构建、10 组自动化测试、513 项双引擎对照及应用签名完整性检查；未执行全新安装和真实休眠 / clean build, 10 suites, 513-case parity and ad-hoc app signature integrity; no clean install or real sleep |
 | `v1.4.0` 首次发布 / initial release (`d85b60c`) · 2026-12-29 | macOS 15.4 · arm64 | `make test` 通过 / passed | 正式标签独立构建、10 组自动化测试、513 项双引擎对照及应用临时签名完整性检查；未执行真实安装和休眠 / release tag build, 10 suites, 513-case parity and ad-hoc app signature integrity; no real install or sleep |
 | `v1.5.0` (`4abab20`) · 2026-12-30 | macOS 15.4 · arm64 | `make test` & `build-pkg.sh` 通过 / passed | macOS 13.0 目标编译、10 组自动化测试（95 项策略含 2% 回差与携带模式、6 场景锁屏状态机、8 项整数校验、513 项对照）及 `.pkg` 打包；未执行真实低版本系统测试 / macOS 13.0 target build, 10 suites, and `.pkg` packaging; no real macOS 13/14 hardware test |
+| `v1.6.0` · 2027-01-01 | macOS 15.4 · arm64 | `make test`、`build-pkg.sh` 与整晚实机验证通过 / passed | macOS 13.0 目标编译、10 组自动化测试（本地 & `TZ=UTC`）、`.pkg` 打包及 M4 MacBook Air 16h 整晚实机（普通保活 6h51m 14.2%/h、深度节能 1h32m 9.8%/h、低电量休眠 7h20m -6%、插电与开盖恢复、零报错）/ macOS 13.0 build, 10 suites (local & UTC), `.pkg` packaging, and 16h overnight M4 test |
 
 The M4 entry summarizes the project’s earlier report. It does not establish a clean-install baseline, the OS version, or particular display and remote-client combinations. Subsequent rows are independent automated test runs.
 

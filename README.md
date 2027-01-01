@@ -7,9 +7,9 @@ LidFox keeps a MacBook running with the lid closed for unattended remote access.
 
 [简体中文](README.zh-CN.md) · [Quick start](#quick-start) · [Compatibility](COMPATIBILITY.md) · [Default configuration](config/config.conf) · [Security and recovery](SECURITY.md)
 
-> **v1.5.0 · Desktop App + PKG Installer + CLI Daemon + Read-Only MCP Preview.** LidFox runs as root and changes system-wide sleep settings. Keep the Mac ventilated. Pause LidFox (or use **Travel Mode**) and verify that the Mac can sleep before packing it away. Sleep disconnects remote sessions, and plugging in power may not wake the Mac.
+> **v1.6.0 · Desktop App + PKG Installer + CLI Daemon + Read-Only MCP Preview.** LidFox runs as root and changes system-wide sleep settings. Keep the Mac ventilated. Pause LidFox (or use **Travel Mode**) and verify that the Mac can sleep before packing it away. Sleep disconnects remote sessions, and plugging in power may not wake the Mac.
 >
-> - **Shipped**: Clamshell keep-awake, two-stage Deep Save + active sleep with 2% one-way battery hysteresis (`BATTERY_HYSTERESIS=2`), thermal protection, independent Watchdog, `DISPLAY_MODE` (`always-on` / `system` / `lid-off`), Travel Mode (`lidfox travel`), `/Applications/LidFox.app` with Launch at Login (`SMAppService.mainApp`) and lid-close lock (`⌘L`), global `/usr/local/bin/lidfox`, and `.pkg` installer.
+> - **Shipped**: Clamshell keep-awake, two-stage Deep Save + active sleep with 2% one-way battery hysteresis (`BATTERY_HYSTERESIS=2`), thermal protection, independent Watchdog, `DISPLAY_MODE` (`always-on` / `system` / `lid-off`), Travel Mode (`lidfox travel`), temporary keep-awake timer (`lidfox timer`), command hold (`lidfox hold`), process triggers (`TRIGGER_PROCESSES`), time-of-day schedule (`SCHEDULE_MODE`), closed-lid power/load reports (`lidfox report` & Doctor tab), in-app `.pkg` update check with `.sha256` verification, `/Applications/LidFox.app` with Launch at Login (`SMAppService.mainApp`) and lid-close lock (`⌘L`), global `/usr/local/bin/lidfox`, and `.pkg` installer.
 > - **Preview**: Read-only stdio MCP server (`lidfox mcp`).
 > - **Foundational Swift Modules**: `LidFoxCore`, `LidFoxControl`, `LidFoxScheduler`, and `LidFoxPower` (unit-tested ahead of native daemon migration).
 
@@ -63,7 +63,7 @@ Look for `Daemon=RUNNING`, `Watchdog=RUNNING` and `config=ok`. These show servic
 
 ### 3. Pause, resume or change settings
 
-The commands below reuse `fox` from the previous step. Set it again if you open another terminal.
+Run `lidfox` directly from any terminal (installed at `/usr/local/bin/lidfox`).
 
 | Task | How |
 | --- | --- |
@@ -128,3 +128,42 @@ For other approaches, see [jayden0903/LidOn](https://github.com/jayden0903/LidOn
 - Signed and notarized distribution
 
 [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Compatibility](COMPATIBILITY.md)
+
+Full installs and upgrades try to launch the menu in the active desktop session. If nobody is logged in, open the app once after login. CLI-only installs skip this step.
+
+## Closed-lid diagnostics
+Background menu diagnostics run every 30 seconds, every 5 seconds while visible. Lid lock events and the 5-second fallback remain active. Daemon CHECK_INTERVAL is unchanged.
+- /var/log/lidfox-battery.log splits by power source and policy (normal, deep_save, low_battery). Delta is end minus start in percentage points. A sleep_or_gap interval alone cannot prove sleep.
+- /var/log/lidfox-load.log records up to five processes using ≥20% CPU at the first eligible closed-lid keep-awake tick and roughly every minute thereafter. Short names, PID, CPU and RSS in KiB only. Samples can miss spikes and do not measure energy. Root/admin access, standard rotation, MCP reports redact process names and diagnostic exports omit raw load logs. Create disable-load in the daemon installation directory to opt out, remove to resume.
+
+Open the Doctor tab or refresh its report manually. Reports require a working /usr/bin/python3. Run `lidfox report --last` or `lidfox report --days 7 --json --redact`. Redact names before sharing.
+
+Multi-day reports include complete segments ending within the last N × 24 hours. Net change sums segment deltas including closed-lid charging. Open segments are excluded. Older unclassified records appear separately. Frequent means at least 80% of at least 10 samples, counting each name once per sample. Missing samples may reflect permissions or disabled collection.
+
+## Temporary keep-awake timer
+
+Use Overview → Timer for 15 or 30 minutes or 1, 2, 4 or 8 hours. The CLI and menu share one system-wide timer. Changes require administrator authorization.
+
+```bash
+sudo lidfox timer start 2h
+lidfox timer status
+lidfox timer status --json
+sudo lidfox timer cancel
+```
+
+- Use whole minutes or hours from 1m to 24h. Starting again replaces the deadline. Status and explain JSON include the timer expiry in Unix seconds, remaining seconds and restore target.
+- For a limited session, pause protection first. Expiry or cancellation returns to pause in that case. An already active policy stays active. The timer never forces sleep or changes display preferences.
+- Battery, thermal and deep-save policies still apply. Time continues during protection. Pause, resume and travel cancel the timer. Travel blocks new timers.
+- Changes apply at the next daemon check. The system-clock deadline survives restarts and includes sleep time. The timer does not wake a sleeping Mac.
+- The menu bar Timer menu also offers **Timed session (sleep after)**, combining pause + timer in one authorization prompt.
+
+## Command hold, process triggers & schedules
+
+- **Command hold**: Run `lidfox hold -- <command...>` to keep awake while a command runs (uses `caffeinate -i` as a normal user, or `sudo lidfox hold -- ...` to temporarily override a paused daemon for closed-lid protection).
+- **Process triggers (`TRIGGER_PROCESSES`)**: Comma-separated process names (configurable in **Settings → Advanced Settings → Process Triggers**, including a native **Choose App…** `.app` picker). When paused, running any matched process temporarily keeps the Mac awake until it exits.
+- **Time-of-day schedule (`SCHEDULE_MODE`, `SCHEDULE_START`, `SCHEDULE_END`)**: Supports `off`, `quiet-hours` (auto-pause during the window, e.g. `23:00`–`07:00`), and `work-hours` (keep awake only during the window). Timers, `hold`, and process triggers can still override a scheduled pause; battery, thermal, and travel safeguards always take priority.
+
+## In-app updates & automated releases
+
+- The menu bar footer checks GitHub `releases/latest` (at most once every 24h automatically, or manually via **Check Updates**). When a newer `.pkg` release is available, clicking **Install `<version>`** downloads it, verifies its `.sha256` checksum, and opens macOS Installer.
+- Pushing a `v*` tag triggers [`.github/workflows/release.yml`](.github/workflows/release.yml) to run `make test`, build `build/LidFox-<version>-<arch>.pkg` + `.sha256`, and attach them to the GitHub Release.

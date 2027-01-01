@@ -227,4 +227,66 @@ else
   echo "SKIP structured JSON assertions: python3 unavailable" >&2
 fi
 
+# CLI 和菜单栏使用同一份截止时间，状态查询无需管理员权限。
+touch "$base/paused"
+timer_start 24h >/dev/null
+for bad in 0m 25h 1441m 1s -1h 08m invalid '1m;false'; do
+  if timer_start "$bad" >/dev/null 2>&1; then exit 1; fi
+done
+timer_info=$(main timer status --json)
+[[ "$timer_info" == '{"expiresAt":87400,"remainingSeconds":86400,"restore":"paused"}' ]]
+launchctl(){
+  if [[ "$*" == *"org.lidfox.daemon"* ]]; then echo "pid = 111"; fi
+  if [[ "$*" == *"org.lidfox.watchdog"* ]]; then echo "pid = 222"; fi
+}
+for cmd in status explain; do
+  result=$(main "$cmd" --json)
+  [[ "$result" == *"$timer_info"* && "$result" == *'"paused":false'* ]]
+done
+timer_cancel
+timer_cancel
+[[ "$(main timer status --json)" == *'"remainingSeconds":0'* ]]
+
+# Process trigger overrides paused in explain --json
+cat > "$config_file" <<'CFG_TP'
+LOW_BATTERY_THRESHOLD=20
+DISPLAY_MODE=system
+TRIGGER_PROCESSES=RustDesk,UU
+CFG_TP
+out_tp_hit=$(LIDFOX_TEST_CONFIG="$config_file" LIDFOX_TEST_PAUSED=1 LIDFOX_TEST_PROCS=$'/Applications/RustDesk.app/Contents/MacOS/RustDesk' explain_cmd --json)
+[[ "$out_tp_hit" == *'"triggerActive":true'* && "$out_tp_hit" == *'"triggerProcesses":"RustDesk"'* && "$out_tp_hit" == *'"paused":false'* ]]
+out_tp_miss=$(LIDFOX_TEST_CONFIG="$config_file" LIDFOX_TEST_PAUSED=1 LIDFOX_TEST_PROCS=$'/usr/sbin/syslogd' explain_cmd --json)
+[[ "$out_tp_miss" == *'"triggerActive":false'* && "$out_tp_miss" == *'"paused":true'* ]]
+rm -f "$base/paused"
+
+# lidfox hold preserves exit codes
+./src/lidfox hold -- /usr/bin/true
+set +e
+./src/lidfox hold -- /usr/bin/false
+hold_false_rc=$?
+set -e
+[[ "$hold_false_rc" -eq 1 ]]
+
+# Schedule mode in explain --json
+cat > "$config_file" <<'CFG_SCHED'
+LOW_BATTERY_THRESHOLD=20
+DISPLAY_MODE=system
+SCHEDULE_MODE=quiet-hours
+SCHEDULE_START=23:00
+SCHEDULE_END=07:00
+CFG_SCHED
+out_sched_hit=$(LIDFOX_TEST_CONFIG="$config_file" LIDFOX_TEST_HHMM=01:30 explain_cmd --json)
+[[ "$out_sched_hit" == *'"scheduleMode":"quiet-hours"'* && "$out_sched_hit" == *'"schedulePaused":true'* && "$out_sched_hit" == *'"paused":true'* ]]
+out_sched_miss=$(LIDFOX_TEST_CONFIG="$config_file" LIDFOX_TEST_HHMM=12:00 explain_cmd --json)
+[[ "$out_sched_miss" == *'"schedulePaused":false'* && "$out_sched_miss" == *'"paused":false'* ]]
+
+# timer_cancel loads SCHEDULE_MODE and resets SleepDisabled when paused by schedule
+timer_start 1h >/dev/null
+touch "$base/timer.guard"
+pmset_calls=''
+setflag(){ pmset_calls+="$1 "; }
+LIDFOX_TEST_CONFIG="$config_file" LIDFOX_TEST_HHMM=01:30 timer_cancel
+[[ "$pmset_calls" == '0 ' ]]
+rm -f "$base/timer.guard"
+
 echo "PASS cli status/explain/doctor tests"

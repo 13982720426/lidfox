@@ -41,7 +41,7 @@ mkdir -p "$base"
 chmod 755 "$base"
 old=0
 if launchctl print system/$label >/dev/null 2>&1; then old=1; fi
-managed_files=("$base/original" "$base/lidfox" "$base/lidfox-watchdog" "$base/config.conf" "$plist" "$watchdog_plist")
+managed_files=("$base/original" "$base/lidfox" "$base/lidfox-watchdog" "$base/lidfox-report.py" "$base/config.conf" "$plist" "$watchdog_plist")
 for b in "${swift_bins[@]}"; do
   managed_files+=("$base/$b")
 done
@@ -108,6 +108,7 @@ trap rollback EXIT
 stop_service
 if [[ ! -f "$base/original" ]]; then install -m 600 "$backup/current" "$base/original"; fi
 install -o root -g wheel -m 755 src/lidfox src/lidfox-watchdog build/thermal-check build/lidfox-core build/lidfox-ctl build/lidfox-sched build/lidfox-power build/lidfox-mcp "$base/"
+install -o root -g wheel -m 644 tools/lidfox-report.py "$base/lidfox-report.py"
 rm -rf "$base/LidFox.app"
 if ((!cli_only)); then
   rm -rf /Applications/LidFox.app
@@ -126,3 +127,6 @@ verify_services "$base" "$expected" "$backup/check" || exit 1
 trap - EXIT
 echo "系统部署成功，备份 $backup"
 head -3 "$backup/check"
+if ((!cli_only)); then
+  /bin/bash scripts/start-menu.sh || echo "请手动打开 /Applications/LidFox.app" >&2
+fi
